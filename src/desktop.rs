@@ -1503,6 +1503,24 @@ fn video_button(names: &[String], verb: &str) -> Option<usize> {
     })
 }
 
+/// The page's video is already playing (`play`) or paused: its button offers the opposite.
+pub fn video_already(screen: &platform::Screen, window: platform::Window, play: bool) -> bool {
+    if !app_win::exe_name(window).is_some_and(|exe| is_browser(&exe)) {
+        return false;
+    }
+    let controls = screen.controls(window, 600).unwrap_or_default();
+    let names: Vec<String> = controls.iter().map(|c| c.name.clone()).collect();
+    let (asked, other) = if play { ("play", "pause") } else { ("pause", "play") };
+    // A bare "Pause" or "Play" is too common to prove anything; the shortcut is the video's.
+    let own = |verb: &str| video_button(&names, verb).filter(|&at| !names[at].eq_ignore_ascii_case(verb));
+    own(asked).is_none() && own(other).is_some()
+}
+
+/// Whether anything at all is playing, by what Windows is told.
+pub fn sounding() -> bool {
+    sessions().iter().any(playing)
+}
+
 /// Plays or pauses the video on the page in front, and checks that its button changed.
 /// A browser gives Windows one player for all its tabs, which may be another tab's.
 /// `None`: there is no such button here.

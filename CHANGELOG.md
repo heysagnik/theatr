@@ -16,12 +16,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com), and versions 
 - Split screen: "split the screen", "open Notepad in split screen".
 - Making files and folders, opening files to edit, and copying a file by its name.
 - Screen brightness: "increase the brightness", "set the brightness to 70 percent".
+- Say "wait" or "no" to stop, then "go on" or what you meant instead ("no, the second one").
+- A switch that already shows what you asked for is left alone, as is a video already playing or paused.
 
 ### Changed
 - Setup is one screen with one button.
 - Listening starts and stops only with the shortcut, and the microphone is closed in between.
 - "Play" uses what is on screen, the open player or YouTube; Spotify only when asked for.
 - One local model, LFM3-VL-2B, replaces two.
+- Theatr waits for the window to come to rest after a click instead of a fixed time.
+- A task may press a plain button again on a new screen, and stops when it is going round in circles.
 
 ### Fixed
 - "Close x" closes the tab of that name and never the whole browser window. "No" and

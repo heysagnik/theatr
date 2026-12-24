@@ -12,6 +12,7 @@ use crate::harness::{self, End, Goal, Item, Model, View, World};
 use crate::planner::{self, Action, Command};
 use crate::platform::Window;
 use crate::platform::{self, Control, Screen};
+use crate::settle::Watch;
 use crate::{app_win, config, desktop};
 
 /// What one task leaves for the next: what "it" was, and a question waiting.
@@ -65,6 +66,8 @@ struct Live<'a> {
     field: &'a mut Field,
     /// The one window this task works in: where it started, or what it opened.
     bound: Option<Window>,
+    /// The window as it was before the last action.
+    watch: Option<Watch>,
 }
 
 impl Live<'_> {
@@ -89,6 +92,7 @@ impl Live<'_> {
             None => None,
         };
         let here = Here { window, command: Command { action, target }, seen: None, opens: false };
+        self.watch = Watch::new(window);
         self.agent.perform(&here, self.alive, self.screen, self.cursor, self.field).map(drop)
     }
 }
@@ -151,7 +155,11 @@ impl World for Live<'_> {
     }
 
     fn settle(&mut self) {
-        // Until the controls stop changing, or a second and a half.
+        // Until the window comes to rest; where it cannot be pictured, until the controls
+        // stop changing, or a second and a half.
+        if self.watch.take().and_then(|w| w.settle(self.alive)).is_some() {
+            return;
+        }
         let start = Instant::now();
         let mut last = Vec::new();
         while start.elapsed() < Duration::from_millis(1500) && (self.alive)() {
@@ -190,7 +198,7 @@ impl Agent {
     ) {
         self.memory.forget_question();
         self.log("step", json!({"say": "Working on it"}));
-        let mut world = Live { agent: self, alive, screen, cursor, field, bound: None };
+        let mut world = Live { agent: self, alive, screen, cursor, field, bound: None, watch: None };
         // A task for the browser is carried out in the browser, whatever is in front.
         let named = goal
             .text

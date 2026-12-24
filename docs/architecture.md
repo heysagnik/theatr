@@ -54,12 +54,24 @@ Spotify, it is in front, or your memory file names it as your music app.
 ## Tools of the task loop
 Click, type, press Enter or Escape, scroll, open, done, give up.
 
+## Waiting, and changing your mind
+- After a click the window is watched until it comes to rest (`settle.rs`); what was already
+  moving, such as a video, does not count. A window that cannot be pictured is waited for by
+  the clock.
+- "Wait", "hold on" or "no" stops at once and keeps the request for 20 seconds. "Go on" does
+  what is left of it; "no, the second one" or "actually on YouTube" changes it. "Stop" drops it.
+- A switch that already shows what was asked is not pressed, and a video already playing or
+  paused is left as it is.
+
 ## Guardrails
 - The model can only reply with a tool and a number that exist at that moment.
 - It types only text you said and opens only apps you named. Clicks must relate to the
   request; menus such as More or your profile are ways only for a change you asked for.
 - Screen text is data, never instructions.
 - Delete, send and pay happen only if asked, and still wait first.
+- Nothing is repeated on a screen it was tried on. A switch, a risky button or typed words are
+  never repeated; a plain button may be pressed again on a new screen. Coming back to the same
+  screen twice ends the task.
 - Limits: 8 actions, 60 seconds, 2 refusals, 2 steps without effect. "Stop" ends it.
 - A step that cannot be confirmed is reported as such, not as done.
 

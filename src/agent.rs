@@ -16,6 +16,7 @@ use crate::intent::{self, Kind, Media, Step, Verb, Volume, Who};
 use crate::models::{Brain, Result, Speech};
 use crate::planner::{self, Action, Command};
 use crate::platform::{self, Control, Screen, Window};
+use crate::settle::Watch;
 use crate::tree::{Found, Tree};
 use crate::vision::Vision;
 use crate::{app_win, config, desktop, dictation, ears, files, know, models, route};
@@ -105,6 +106,14 @@ enum Work {
     Task(harness::Goal),
 }
 
+/// A request stopped by "wait" or "no", kept for "go on" or a change to it.
+struct Held {
+    when: Instant,
+    words: String,
+    /// The steps not yet done, where it was a list of steps.
+    steps: Vec<Step>,
+}
+
 struct Plan {
     version: u64,
     work: Work,
@@ -157,6 +166,9 @@ pub struct Agent {
     written: Mutex<Option<(Instant, Window, Vec<String>)>>, // typed here, in pieces, to take back
     last: Mutex<Option<(Instant, Vec<Step>)>>,              // what was done last
     memory: task::Memory,
+    planned: Mutex<(u64, String)>,        // the words the newest plan came from
+    underway: Mutex<(String, Vec<Step>)>, // what is being done, and its steps still to do
+    held: Mutex<Option<Held>>,
     busy: AtomicUsize,                       // tasks running that the pill should stay for
     heard_at: Mutex<(u64, Option<Instant>)>, // the read made as speech began
     events: Mutex<Option<Sender<Value>>>,
@@ -171,6 +183,9 @@ impl Agent {
             job: AtomicU64::new(0),
             last: Mutex::new(None),
             memory: Default::default(),
+            planned: Default::default(),
+            underway: Default::default(),
+            held: Default::default(),
             busy: AtomicUsize::new(0),
             dictating: AtomicBool::new(false),
             written: Mutex::new(None),
@@ -325,11 +340,31 @@ impl Agent {
 
     /// Call off whatever is planned or counting down.
     pub fn halt(&self) {
+        *self.held.lock().unwrap() = None;
+        self.call_off(false);
+    }
+
+    /// The same, but what was in hand is kept for "go on" or a change to it.
+    fn hold_back(&self) {
+        let planned = self.intent.lock().unwrap().held.is_some();
+        let kept = planned || self.busy.load(Ordering::SeqCst) > 0;
+        if kept {
+            let (words, steps) = if planned {
+                (self.planned.lock().unwrap().1.clone(), Vec::new())
+            } else {
+                self.underway.lock().unwrap().clone()
+            };
+            *self.held.lock().unwrap() = Some(Held { when: Instant::now(), words, steps });
+        }
+        self.call_off(kept);
+    }
+
+    fn call_off(&self, kept: bool) {
         self.bump(&mut self.intent.lock().unwrap());
         self.job.fetch_add(1, Ordering::SeqCst);
         self.memory.forget_question();
         self.dictating.store(false, Ordering::SeqCst);
-        self.log("stopped", json!({}));
+        self.log("stopped", json!({"held": kept}));
     }
 
     /// Whether the person is still being dealt with: a follow-up may come, a question
@@ -375,8 +410,15 @@ impl Agent {
         }
         let letters: String = words.to_lowercase().chars().filter(|c| c.is_ascii_lowercase() || *c == ' ').collect();
         let called_off = !self.dictating.load(Ordering::SeqCst) && intent::refuses(words);
-        if STOP_WORDS.contains(&letters.trim()) || called_off {
+        if STOP_WORDS.contains(&letters.trim()) {
             return self.halt();
+        }
+        // "Hold on" with nothing in hand is only talk.
+        let waiting = !self.dictating.load(Ordering::SeqCst)
+            && intent::asks_to_wait(words)
+            && (self.busy.load(Ordering::SeqCst) > 0 || self.held.lock().unwrap().is_some());
+        if called_off || waiting {
+            return self.hold_back();
         }
         let version = {
             let mut intent = self.intent.lock().unwrap();
@@ -483,6 +525,31 @@ impl Agent {
                 }
                 continue;
             }
+            // What was stopped with "wait" or "no": go on with it, or change it.
+            let held = self
+                .held
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|h| h.when.elapsed() < MEMORY)
+                .map(|h| (h.words.clone(), h.steps.clone()));
+            let mut words = words;
+            if let Some((before, steps)) = held {
+                if intent::goes_on(&words) {
+                    if steps.is_empty() {
+                        words = before;
+                    } else {
+                        if self.settled(version) {
+                            *self.planned.lock().unwrap() = (version, before);
+                            self.send(Plan { version, work: Work::Steps(steps) });
+                        }
+                        continue;
+                    }
+                } else if let Some(changed) = intent::redirected(&before, &words) {
+                    words = changed;
+                }
+            }
+            *self.planned.lock().unwrap() = (version, words.clone());
             let own = dictation::command(&words).map(|step| vec![step]);
             // While dictating, only line breaks, Enter and taking words back are not text.
             let own = own.or_else(|| self.dictating.load(Ordering::SeqCst).then(|| dictated(&words)));
@@ -736,6 +803,14 @@ impl Agent {
         let mut field: Field = None;
         for (job, plan) in plans {
             let _busy = self.busy();
+            // Something new is being done: what was held is past.
+            *self.held.lock().unwrap() = None;
+            let asked = self.planned.lock().unwrap().clone();
+            let steps = match &plan.work {
+                Work::Steps(steps) => steps.clone(),
+                _ => Vec::new(),
+            };
+            *self.underway.lock().unwrap() = (if asked.0 == plan.version { asked.1 } else { String::new() }, steps);
             // What the person does from now on ends what is being driven.
             if !self.dictating.load(Ordering::SeqCst) {
                 drive::begin();
@@ -797,9 +872,20 @@ impl Agent {
             Err("it moved or closed, say it again")
         } else if !self.unchanged(&here) {
             Err("the screen changed")
+        } else if let Some(said) = self.shown_already(&here, screen) {
+            self.log("answer", json!({"title": said, "detail": ""}));
+            Ok(())
         } else {
             self.run(&here, alive, screen, cursor, field)
         }
+    }
+
+    /// "Turn on x" when x is on already: the press would turn it off.
+    fn shown_already(&self, here: &Here, screen: &Screen) -> Option<String> {
+        let target = here.command.target.as_ref().filter(|_| here.command.action == Action::Click)?;
+        let state = screen.tree(here.window).ok()?.state_of(target)?;
+        let words = self.intent.lock().unwrap().current.1.clone();
+        intent::already(&words, &target.name, &state)
     }
 
     /// The wait before a risky action is long enough for the screen to move: the
@@ -840,6 +926,7 @@ impl Agent {
             if !alive() {
                 return Err("called off");
             }
+            self.underway.lock().unwrap().1 = steps[i..].to_vec();
             self.log("step", json!({"say": doing(step)}));
             // A page or program that was only just opened needs time to show itself.
             let patience = if i == 0 { Duration::ZERO } else { SETTLE };
@@ -967,6 +1054,10 @@ impl Agent {
             {
                 "Playing the video".to_string()
             }
+            // Not another player: that would start something nobody asked for.
+            Step::Media(Media::Play) if front().is_ok_and(|w| desktop::video_already(screen, w, true)) => {
+                "The video is already playing".to_string()
+            }
             Step::Media(Media::Play) => match desktop::media(Media::Play) {
                 Ok(title) => format!("Playing {title}"),
                 // Nothing to resume: the Play button of what is in front, if it has one.
@@ -992,6 +1083,10 @@ impl Agent {
                     if let Some(done) = page {
                         done?;
                         return Ok(Some("Paused the video".into()));
+                    }
+                    // Paused already, with nothing else to pause.
+                    if !desktop::sounding() && front().is_ok_and(|w| desktop::video_already(screen, w, false)) {
+                        return Ok(Some("The video is already paused".into()));
                     }
                 }
                 let title = desktop::media(*what)?;
@@ -1792,6 +1887,8 @@ impl Agent {
         field: &mut Field,
     ) -> Outcome {
         let in_view = desktop::in_view(plan.window);
+        let watched = plan.command.action == Action::Click && !plan.opens && !self.options.dry_run;
+        let watch = watched.then(|| Watch::new(plan.window)).flatten();
         let (how, before) = self.perform(plan, alive, screen, cursor, field)?;
         self.log("done", json!({"dry_run": self.options.dry_run, "how": how}));
         let (Some(before), Some(target), Action::Click) = (before, &plan.command.target, &plan.command.action) else {
@@ -1808,7 +1905,9 @@ impl Agent {
         if target.kind == "textbox" || plan.seen.is_some() {
             return Ok(());
         }
-        for wait in [250, 500, 900] {
+        // As soon as the window comes to rest; then by the clock, for what is slow to say so.
+        let first = if watch.and_then(|w| w.settle(alive)).is_some() { 0 } else { 250 };
+        for wait in [first, 500, 900] {
             std::thread::sleep(Duration::from_millis(wait));
             if !alive() {
                 return Ok(());

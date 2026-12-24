@@ -328,6 +328,68 @@ fn words_only(text: &str) -> Vec<&str> {
     text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !FILLER.contains(w)).collect()
 }
 
+/// The words ask for a state that this control already shows, so pressing it would undo
+/// it: what to say instead. A switch reads "on"/"off", a part that opens
+/// "expanded"/"collapsed"; anything else is pressed as asked.
+pub fn already(words: &str, name: &str, state: &str) -> Option<String> {
+    let line = words.to_lowercase();
+    let all = words_only(&line);
+    let line = format!(" {} ", all.join(" "));
+    let asks = |ways: &[&str]| ways.iter().any(|w| line.contains(&format!(" {w} ")));
+    let split = |verb: &str| all.iter().position(|w| *w == verb).is_some_and(|at| all[at + 1..].contains(&"on"));
+    let split_off = |verb: &str| all.iter().position(|w| *w == verb).is_some_and(|at| all[at + 1..].contains(&"off"));
+    let want = if asks(&["turn off", "switch off", "disable", "uncheck", "untick"]) || split_off("turn") {
+        "off"
+    } else if asks(&["turn on", "switch on", "enable", "check", "tick"]) || split("turn") {
+        "on"
+    } else if asks(&["collapse"]) {
+        "collapsed"
+    } else if asks(&["expand"]) {
+        "expanded"
+    } else {
+        return None;
+    };
+    (state == want).then(|| format!("{name} is already {want}"))
+}
+
+/// "Wait", "hold on": stop for now, more is coming.
+pub fn asks_to_wait(words: &str) -> bool {
+    let line = words.to_lowercase();
+    let line = words_only(&line).join(" ");
+    ["wait", "hold on", "hang on", "one second", "one moment", "wait a second", "wait a moment", "wait wait"]
+        .contains(&line.as_str())
+}
+
+/// "Go on": carry on with what was held.
+pub fn goes_on(words: &str) -> bool {
+    let line = words.to_lowercase();
+    let line = words_only(&line).join(" ");
+    ["go on", "carry on", "continue", "resume", "go ahead", "keep going", "proceed", "continue it"]
+        .contains(&line.as_str())
+}
+
+/// What was held and what was said next, as one request, when the words only make sense
+/// as a change to it: "no, the second one", "actually on youtube".
+pub fn redirected(held: &str, words: &str) -> Option<String> {
+    let line = words.to_lowercase();
+    let all: Vec<&str> = line.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect();
+    let rest: &[&str] = match all.as_slice() {
+        ["no" | "nope" | "actually" | "instead", rest @ ..] => rest,
+        ["i", "meant" | "mean", rest @ ..] => rest,
+        ["not", ..] | ["the", ..] => &all,
+        _ => return None,
+    };
+    // A whole new order stands on its own, and "no, don't" only refuses.
+    const ORDERS: [&str; 16] = [
+        "open", "click", "close", "play", "pause", "scroll", "type", "search", "go", "press", "show", "turn", "set",
+        "start", "stop", "switch",
+    ];
+    if rest.is_empty() || refuses(words) || ORDERS.contains(&rest[0]) {
+        return None;
+    }
+    Some(format!("{}, no, {}", held.trim().trim_end_matches(['.', '!', '?']), rest.join(" ")))
+}
+
 /// "open x", "double click x": x is to be opened, where "click x" and "select x" only pick it.
 pub fn opens(words: &str) -> bool {
     let line = words.to_lowercase();
@@ -3424,5 +3486,33 @@ mod tests {
             parse("open spotify and play shape of you");
         }
         println!("{:?} each", start.elapsed() / 1000);
+    }
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+
+    #[test]
+    fn waiting_and_changing() {
+        assert!(asks_to_wait("Hold on.") && asks_to_wait("wait") && !asks_to_wait("wait for the page"));
+        assert!(goes_on("Go on.") && !goes_on("go on youtube"));
+        let held = "open the first video.";
+        assert_eq!(redirected(held, "No, the second one").as_deref(), Some("open the first video, no, the second one"));
+        assert_eq!(redirected(held, "actually on youtube").as_deref(), Some("open the first video, no, on youtube"));
+        for alone in ["open notepad", "no", "no, don't", "actually open notepad", "that was fun"] {
+            assert_eq!(redirected(held, alone), None, "{alone}");
+        }
+    }
+
+    #[test]
+    fn a_state_already_shown_is_left_alone() {
+        assert!(already("turn on dark mode", "Dark mode", "on").is_some());
+        assert!(already("turn dark mode on", "Dark mode", "on").is_some());
+        assert!(already("disable bluetooth", "Bluetooth", "off").is_some());
+        assert!(already("turn off dark mode", "Dark mode", "on").is_none());
+        assert!(already("click dark mode", "Dark mode", "on").is_none());
+        assert!(already("expand the menu", "Menu", "collapsed").is_none());
+        assert!(already("check the message", "Message", "selected").is_none());
     }
 }

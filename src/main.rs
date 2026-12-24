@@ -33,6 +33,7 @@ mod planner;
 mod platform;
 mod route;
 mod settings;
+mod settle;
 mod tree;
 mod ui_app;
 mod update;

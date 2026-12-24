@@ -577,7 +577,11 @@ impl Pill {
             // A "stop" overheard with nothing going on brings nothing up.
             "stopped" if self.visible => {
                 self.mark_off();
-                self.say(Kind::Notice, "Stopped", "", "stop", 1.4);
+                if data["held"] == true {
+                    self.say(Kind::Notice, "Waiting", "Say go on, or what instead", "stop", 4.0);
+                } else {
+                    self.say(Kind::Notice, "Stopped", "", "stop", 1.4);
+                }
             }
             // Something asked for that has no control to show: a time, a sum, a report.
             "answer" => {

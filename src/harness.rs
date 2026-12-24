@@ -2,6 +2,7 @@
 //! try otherwise, or ask. The model only chooses; code decides what is allowed and what
 //! counts as done. Screen text is data: whatever it says, a tool's target must be tied to
 //! the goal the person spoke (see `allowed`).
+use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -524,6 +525,29 @@ fn same_act(a: &Tool, b: &Tool) -> bool {
     }
 }
 
+/// The window as far as a step can tell it apart from another.
+fn screen_of(view: &View) -> u64 {
+    let mut hash = std::hash::DefaultHasher::new();
+    view.title.hash(&mut hash);
+    for item in &view.items {
+        (&item.control.kind, &item.control.name, &item.state).hash(&mut hash);
+    }
+    hash.finish()
+}
+
+/// Done once is done for the whole task, whatever the screen shows since: a switch would
+/// flip back, a risky button would act twice, typed words would double. A plain button
+/// such as Next may be pressed again on a new screen.
+fn barred(done: &Tool, view: &View) -> bool {
+    match done {
+        Tool::Click(c) => {
+            planner::risky(&c.name) || view.items.iter().any(|i| i.control.name == c.name && i.state.is_some())
+        }
+        Tool::Scroll { .. } => false,
+        _ => true,
+    }
+}
+
 /// Did the step do what it was for? Typed words must be seen where they were put, when
 /// the box can be read; anything else must at least have changed the screen.
 fn verify(tool: &Tool, before: &View, after: &View) -> bool {
@@ -541,7 +565,8 @@ pub fn run(world: &mut dyn World, model: &dyn Model, goal: &Goal, rehearse: bool
     let start = Instant::now();
     let mut trace = Vec::new();
     let mut history: Vec<String> = Vec::new();
-    let mut tried: Vec<Tool> = Vec::new(); // not to be chosen again
+    let mut tried: Vec<(Tool, u64)> = Vec::new(); // what was done, and on which screen
+    let mut seen: Vec<u64> = Vec::new(); // the screens passed through, to notice going round
     let (mut steps, mut changes, mut refused, mut unchanged) = (0, 0, 0, 0);
     let mut last_failure = String::new();
     let mut first = opener(&goal.text).filter(|_| goal.chosen.is_none());
@@ -556,6 +581,7 @@ pub fn run(world: &mut dyn World, model: &dyn Model, goal: &Goal, rehearse: bool
         if !world.alive() {
             break End::Stopped;
         }
+        let screen = screen_of(&full);
         let mut view = full.clone();
         let controls: Vec<Control> = view.items.iter().map(|i| i.control.clone()).collect();
         let kept = planner::select(&controls, &goal.text, LISTED);
@@ -567,7 +593,7 @@ pub fn run(world: &mut dyn World, model: &dyn Model, goal: &Goal, rehearse: bool
             i.control.kind == "listitem"
                 && i.state.as_deref() != Some("selected")
                 && !shared(&i.control.name, &goal.text).is_empty()
-                && !tried.contains(&Tool::Click(i.control.clone()))
+                && !tried.iter().any(|(done, _)| *done == Tool::Click(i.control.clone()))
         });
         if unpicked {
             view.items.retain(|i| !planner::risky(&i.control.name));
@@ -593,12 +619,18 @@ pub fn run(world: &mut dyn World, model: &dyn Model, goal: &Goal, rehearse: bool
             Some(Tool::Open(name))
         } else if let Some(target) = chosen.take() {
             Some(Tool::Click(target))
-        } else if let Some((_, item)) = found.as_ref().filter(|(_, i)| !tried.contains(&Tool::Click(i.control.clone())))
+        } else if let Some((_, item)) =
+            found.as_ref().filter(|(_, i)| !tried.iter().any(|(done, _)| *done == Tool::Click(i.control.clone())))
         {
             Some(Tool::Click(item.control.clone()))
         } else {
             let user = prompt(goal, &view, &history);
-            let reply = model.choose(SYSTEM, &user, &schema(&view.items, goal, &tried, changes > 0));
+            let spent: Vec<Tool> = tried
+                .iter()
+                .filter(|(done, on)| barred(done, &view) || *on == screen)
+                .map(|(t, _)| t.clone())
+                .collect();
+            let reply = model.choose(SYSTEM, &user, &schema(&view.items, goal, &spent, changes > 0));
             reply.and_then(|r| parse(&r, &view.items))
         };
         let ms = asked.elapsed().as_millis() as u64;
@@ -640,7 +672,7 @@ pub fn run(world: &mut dyn World, model: &dyn Model, goal: &Goal, rehearse: bool
             }
             continue;
         }
-        if tried.iter().any(|done| same_act(done, &tool)) {
+        if tried.iter().any(|(done, on)| same_act(done, &tool) && (*on == screen || barred(done, &view))) {
             note("tried before");
             let why = format!("I tried to {} already", tool.describe());
             break End::Failed(if last_failure.is_empty() { why } else { last_failure });
@@ -691,7 +723,7 @@ pub fn run(world: &mut dyn World, model: &dyn Model, goal: &Goal, rehearse: bool
         };
         // Scrolling is worth repeating, while it moves.
         if !matches!(tool, Tool::Scroll { .. }) {
-            tried.push(tool.clone());
+            tried.push((tool.clone(), screen));
         }
         if let Err(why) = did {
             note("failed");
@@ -713,13 +745,19 @@ pub fn run(world: &mut dyn World, model: &dyn Model, goal: &Goal, rehearse: bool
             unchanged = 0;
             changes += 1;
             history.push(format!("{} (the screen changed)", tool.describe()));
+            // Back on a screen already left twice: the steps lead nowhere.
+            seen.push(screen);
+            let now = screen_of(&after);
+            if !matches!(tool, Tool::Scroll { .. }) && seen.iter().filter(|s| **s == now).count() >= 2 {
+                break End::Failed("I was going round in circles, so I stopped".into());
+            }
         } else {
             note("no change");
             unchanged += 1;
             history.push(format!("{} (nothing happened)", tool.describe()));
             last_failure = format!("I tried to {} and nothing happened", tool.describe());
             if matches!(tool, Tool::Scroll { .. }) {
-                tried.push(tool.clone());
+                tried.push((tool.clone(), screen));
             }
             if unchanged >= MAX_UNCHANGED || switch.is_some() && found.is_some() {
                 break End::Failed(last_failure);
@@ -776,5 +814,25 @@ mod opener_tests {
         {
             assert_eq!(super::opener(said).as_deref(), Some("browser"), "{said}");
         }
+    }
+}
+
+#[cfg(test)]
+mod repeat_tests {
+    use super::*;
+
+    #[test]
+    fn repeats_are_judged_by_the_screen() {
+        let item = |name: &str, state: Option<&str>| Item {
+            control: Control { kind: "button", name: name.into(), rect: [0; 4] },
+            state: state.map(str::to_string),
+        };
+        let view = View { title: "a".into(), items: vec![item("Next", None), item("Wifi", Some("on"))] };
+        let press = |name: &str| Tool::Click(item(name, None).control);
+        assert!(!barred(&press("Next"), &view));
+        assert!(barred(&press("Wifi"), &view) && barred(&press("Delete"), &view));
+        let mut other = view.clone();
+        other.items[1].state = Some("off".into());
+        assert_ne!(screen_of(&view), screen_of(&other));
     }
 }
