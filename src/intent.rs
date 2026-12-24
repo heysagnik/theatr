@@ -220,6 +220,12 @@ pub enum Step {
         n: usize,
         kind: Kind,
     },
+    /// "open the first mail", "open the mail from Sam": the `n`th row of the mail list
+    /// that says all of `about`.
+    Mail {
+        n: usize,
+        about: String,
+    },
     /// Words for whoever is in the open chat, sent only if `send`.
     Message {
         text: String,
@@ -998,6 +1004,12 @@ fn clause(words: &str, tokens: &[Token]) -> Vec<Step> {
             return vec![Step::Open(name.clone()), Step::Window(Verb::Maximize, Who::App(name))];
         }
     }
+    if let Some(step) = mail(said) {
+        return vec![step];
+    }
+    if let Some(steps) = copy_into(said) {
+        return steps;
+    }
     if let Some(step) = crate::know::part_of_app(said) {
         return vec![step];
     }
@@ -1017,6 +1029,56 @@ fn clause(words: &str, tokens: &[Token]) -> Vec<Step> {
     }
     let text = &words[tokens[skipped].start..tokens[skipped + said.len() - 1].end];
     vec![Step::Screen(text.to_string())]
+}
+
+/// A mail in the list, by place, by what marks it, or by who sent it.
+fn mail(said: &[&str]) -> Option<Step> {
+    let rest = match said {
+        ["open" | "click" | "read" | "select" | "check" | "show", rest @ ..] => rest,
+        ["go", "to", rest @ ..] => rest,
+        _ => return None,
+    };
+    let rest: Vec<&str> = rest.iter().copied().filter(|w| !["the", "my", "me", "a", "on", "ma"].contains(w)).collect();
+    let at = rest.iter().position(|w| ["mail", "email", "e-mail", "gmail"].contains(w))?;
+    let (before, after) = (&rest[..at], &rest[at + 1..]);
+    let n = before.iter().find_map(|w| match *w {
+        "first" | "1st" | "latest" | "newest" | "top" => Some(1),
+        "second" | "2nd" => Some(2),
+        "third" | "3rd" => Some(3),
+        "fourth" | "4th" => Some(4),
+        "fifth" | "5th" => Some(5),
+        _ => None,
+    });
+    let mut about: Vec<&str> = before.iter().copied().filter(|w| ["starred", "unread"].contains(w)).collect();
+    match after {
+        [] => {}
+        ["from" | "by" | "about", who @ ..] | ["sent", "from" | "by", who @ ..] if !who.is_empty() => about.extend(who),
+        _ => return None,
+    }
+    // "Open mail" and "open gmail" open the app.
+    (n.is_some() || !about.is_empty()).then(|| Step::Mail { n: n.unwrap_or(1), about: about.join(" ") })
+}
+
+/// "Copy everything to Notepad": taken from the window in front and put in the other.
+fn copy_into(said: &[&str]) -> Option<Vec<Step>> {
+    let (all, rest) = match said {
+        ["copy", "everything" | "all", rest @ ..] => (true, rest),
+        ["copy", "this" | "that" | "it", rest @ ..] => (false, rest),
+        _ => return None,
+    };
+    let app = match rest {
+        ["to" | "into", "the", app @ ..]
+        | ["to" | "into", app @ ..]
+        | ["and", "paste", "it" | "that", "in" | "into", app @ ..]
+            if (1..=3).contains(&app.len()) =>
+        {
+            app.join(" ")
+        }
+        _ => return None,
+    };
+    let mut steps = if all { vec![Step::Keys("select all", &[CTRL, 0x41])] } else { Vec::new() };
+    steps.extend([Step::Keys("copy", &[CTRL, 0x43]), Step::Open(app), Step::Keys("paste", &[CTRL, 0x56])]);
+    Some(steps)
 }
 
 /// "type hello in the chat": written there, not sent.
@@ -1137,7 +1199,11 @@ fn sound(said: &[&str]) -> Option<Step> {
         _ => return None,
     };
     match rest {
-        ["this" | "that"] | ["video"] | ["this" | "that", "video"] => Some(Step::Sound { on, tab: false }),
+        ["this" | "that"]
+        | ["video" | "reel" | "short" | "clip" | "story"]
+        | ["this" | "that" | "the" | "a", "video" | "reel" | "short" | "clip" | "story"] => {
+            Some(Step::Sound { on, tab: false })
+        }
         ["tab"] | ["this" | "that", "tab"] => Some(Step::Sound { on, tab: true }),
         // "click the unmute button" is about what is on the page.
         [] if said.contains(&"button") => Some(Step::Sound { on, tab: false }),
@@ -3514,5 +3580,52 @@ mod hold_tests {
         assert!(already("click dark mode", "Dark mode", "on").is_none());
         assert!(already("expand the menu", "Menu", "collapsed").is_none());
         assert!(already("check the message", "Message", "selected").is_none());
+    }
+}
+
+#[cfg(test)]
+mod said_in_use {
+    use super::*;
+
+    fn mail(n: usize, about: &str) -> Step {
+        Step::Mail { n, about: about.into() }
+    }
+
+    #[test]
+    fn mail_is_counted_and_found_by_sender() {
+        for (said, step) in [
+            ("open the first mail", mail(1, "")),
+            ("Open the first starred ma email.", mail(1, "starred")),
+            ("Open the mail sent from Prasad.", mail(1, "prasad")),
+            ("open the second email", mail(2, "")),
+        ] {
+            assert_eq!(parse(said), Some(vec![step]), "{said}");
+        }
+        assert_eq!(parse("open mail"), Some(vec![Step::Open("mail".into())]));
+    }
+
+    #[test]
+    fn a_reel_is_unmuted_and_text_is_copied_across() {
+        for said in ["unmute a reel", "unmute the reel", "Unmute this reel."] {
+            assert_eq!(parse(said), Some(vec![Step::Sound { on: true, tab: false }]), "{said}");
+        }
+        let steps = parse("copy everything to notepad").unwrap();
+        assert_eq!(steps.len(), 4, "{steps:?}");
+    }
+
+    #[test]
+    #[ignore]
+    fn probe_long_requests() {
+        for said in [
+            "open my mail and then open the first mail",
+            "open instagram and go to reels and unmute the reel",
+            "open youtube, search for lofi music and play the first video",
+            "can you open gmail and after that open the mail from Prasad and read it",
+            "go to whatsapp and check the message from mum then reply I will be late",
+            "I want you to open the downloads folder and open the latest file",
+            "copy everything to notepad and save it",
+        ] {
+            println!("{said:?}\n    {:?}", parse(said));
+        }
     }
 }

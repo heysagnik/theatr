@@ -689,10 +689,15 @@ impl Agent {
             Worked::Do(here) => Some(Work::Here(here)),
             Worked::Asked => None,
             Worked::Nothing => {
-                if self.settled(version) {
+                if !self.settled(version) {
+                    None
+                } else if self.options.anywhere && route::worth_asking(words) && !Tree::exact_only(words) {
+                    self.log("step", json!({"say": "Looking further"}));
+                    Some(Work::Task(self.memory.goal(words, MEMORY)))
+                } else {
                     self.log("dropped", json!({"reason": "I could not find that on screen"}));
+                    None
                 }
-                None
             }
         }
     }
@@ -938,7 +943,20 @@ impl Agent {
                     desktop::open_new(name)?;
                     Some(format!("Opened {name}"))
                 }
-                _ => self.step(step, patience, alive, screen, cursor, field)?,
+                _ => match self.step(step, patience, alive, screen, cursor, field) {
+                    // Not in sight: the loop goes looking for it, if nothing waits on it.
+                    Err("I could not find that on screen") if i + 1 == steps.len() && self.options.anywhere => {
+                        let wanted = match step {
+                            Step::Screen(words) if !Tree::exact_only(words) => words.clone(),
+                            Step::Open(name) => format!("open {name}"),
+                            _ => return Err("I could not find that on screen"),
+                        };
+                        self.log("step", json!({"say": "Looking further"}));
+                        self.carry_task(self.memory.goal(&wanted, MEMORY), alive, screen, cursor, field);
+                        None
+                    }
+                    done => done?,
+                },
             };
             // Steps on screen report themselves.
             if let (Some(said), true) = (said, i + 1 == steps.len()) {
@@ -1165,6 +1183,14 @@ impl Agent {
                     }
                     Err(reason) => return Err(reason),
                 }
+            }
+            Step::Mail { n, about } => {
+                let window = front()?;
+                // A mailbox just opened by the step before must be showing by now.
+                if !patience.is_zero() {
+                    std::thread::sleep(Duration::from_millis(1500));
+                }
+                format!("Opened {}", desktop::open_mail(screen, window, *n, about, alive)?)
             }
             Step::Message { text, send } => {
                 let window = front()?;
@@ -2085,6 +2111,7 @@ fn doing(step: &Step) -> String {
         Step::Dismiss => "Closing the pop-up".into(),
         Step::PlayMusic(Some(song)) | Step::Play(Some(song)) => format!("Finding {song}"),
         Step::Playlist(_) => "Finding the playlist".into(),
+        Step::Mail { .. } => "Opening the mail".into(),
         Step::Sound { on, .. } => if *on { "Unmuting" } else { "Muting" }.into(),
         Step::CloseSite(name) => format!("Closing {name}"),
         Step::CloseThis => "Closing this".into(),

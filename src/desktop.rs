@@ -1433,13 +1433,78 @@ fn muted() -> bool {
     speakers().and_then(|s| unsafe { s.GetMute() }).is_ok_and(|m| m.as_bool())
 }
 
+/// The rows of a mail list, top first: wide lines, one under another.
+fn mails(rows: &[Seen], page: [i32; 4]) -> Vec<(usize, String)> {
+    let wide = (page[2] - page[0]) * 2 / 5;
+    let mut fit: Vec<usize> = (0..rows.len())
+        .filter(|&i| {
+            let [left, top, right, bottom] = rows[i].rect;
+            rows[i].visible
+                && !rows[i].name.trim().is_empty()
+                && (18..=130).contains(&(bottom - top))
+                && right - left > wide
+        })
+        .collect();
+    fit.sort_by_key(|&i| rows[i].rect[1]);
+    let mut found: Vec<(usize, String)> = Vec::new();
+    let mut below = i32::MIN;
+    for i in fit {
+        let [_, top, _, bottom] = rows[i].rect;
+        if (top + bottom) / 2 >= below {
+            found.push((i, rows[i].name.clone()));
+            below = bottom;
+        }
+    }
+    found
+}
+
+/// Opens the `n`th mail that says every word of `about`.
+pub fn open_mail(
+    screen: &platform::Screen,
+    window: platform::Window,
+    n: usize,
+    about: &str,
+    alive: &dyn Fn() -> bool,
+) -> Result<String, &'static str> {
+    let (page, at) = page_of(screen, window).ok_or("I could not read the window")?;
+    let kinds = [UIA_DataItemControlTypeId, UIA_ListItemControlTypeId];
+    let (elements, seen): (Vec<_>, Vec<_>) = read_all(screen, &page, &kinds).into_iter().unzip();
+    let wanted: Vec<String> = about.to_lowercase().split_whitespace().map(str::to_string).collect();
+    let found = mails(&seen, at.rect);
+    if found.is_empty() {
+        return Err("I see no list of mail here");
+    }
+    let (i, name) = found
+        .into_iter()
+        .filter(|(_, name)| {
+            let name = name.to_lowercase();
+            wanted.iter().all(|w| name.contains(w.as_str()))
+        })
+        .nth(n.saturating_sub(1))
+        .ok_or("I do not see that mail in the list")?;
+    press(screen, window, &elements[i], alive)?;
+    Ok(name.chars().take(60).collect())
+}
+
 /// The mute button wanted, among these names: a video's, or with `tab` the browser's.
 fn sound_button(names: &[String], verb: &str, tab: bool) -> Option<usize> {
+    // Sites say it in their own ways; a muted conversation or notice is not sound.
+    let others: &[&str] = if verb == "unmute" {
+        &["tap to unmute", "click to unmute", "turn on sound", "turn sound on", "audio is muted", "video is muted"]
+    } else {
+        &["turn off sound", "turn sound off", "audio is playing"]
+    };
     (0..names.len()).find(|&i| {
         let name = names[i].to_lowercase();
-        let mut words = name.split_whitespace();
-        words.next() == Some(verb) && name.contains("tab") == tab
+        let said = name.split_whitespace().next() == Some(verb) || others.iter().any(|o| name.starts_with(o));
+        let quiet = ["notification", "conversation", "chat", "thread"].iter().any(|w| name.contains(w));
+        said && !quiet && name.contains("tab") == tab
     })
+}
+
+/// A sound switch whose name does not say which way it is.
+fn sound_toggle(names: &[String]) -> Option<usize> {
+    names.iter().position(|n| n.eq_ignore_ascii_case("toggle audio") || n.eq_ignore_ascii_case("toggle sound"))
 }
 
 /// Turns the page's (or the tab's) sound on or off and checks that its button changed.
@@ -1468,6 +1533,8 @@ pub fn page_sound(
         }
         std::thread::sleep(Duration::from_millis(200));
     };
+    let unsure = found.is_none() && sound_button(&names, other, tab).is_none();
+    let found = found.or_else(|| sound_toggle(&names).filter(|_| unsure && !tab));
     let Some(at) = found else {
         return Err(match sound_button(&names, other, tab) {
             Some(_) if on => "it is not muted",
@@ -1480,6 +1547,9 @@ pub fn page_sound(
     let tree = screen.tree(window).map_err(|_| "I could not read the window")?;
     let button = tree.node_of(&controls[at]).and_then(|at| tree.element(at)).ok_or("I found no mute button here")?;
     press(screen, window, button, alive)?;
+    if unsure {
+        return Ok("Pressed the sound button; I cannot tell which way it is now".into());
+    }
     let start = Instant::now();
     while alive() && start.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(150));

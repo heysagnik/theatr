@@ -230,6 +230,12 @@ fn a_way(name: &str) -> bool {
     name.len() <= 3 && name.iter().any(|w| WAYS.contains(&w.as_str()))
 }
 
+/// A menu or a way back: pressing it does nothing but show more.
+fn only_looks(name: &str) -> bool {
+    let name = words(name);
+    name.len() <= 3 && name.iter().any(|w| ["menu", "more", "back", "navigation"].contains(&w.as_str()))
+}
+
 /// Changing something is what takes one through menus and settings.
 fn changing(goal: &str) -> bool {
     const WORDS: &[&str] = &[
@@ -306,7 +312,9 @@ fn allowed(tool: &Tool, goal: &Goal) -> Result<(), String> {
                 return Err(format!("I will not press {}: you did not ask for that", c.name));
             }
             let on_the_way = flows::find(text).is_some_and(|f| f.level(&c.name).is_some());
-            let tied = !shared(&c.name, &about).is_empty() || (a_way(&c.name) && changing(text)) || on_the_way;
+            // Opening a menu changes nothing, so it may always be looked into.
+            let way = a_way(&c.name) && (changing(text) || only_looks(&c.name));
+            let tied = !shared(&c.name, &about).is_empty() || way || on_the_way;
             if !tied && !planner::risky(&c.name) {
                 return Err(format!("{} has nothing to do with what you asked", c.name));
             }
