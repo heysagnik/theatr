@@ -501,12 +501,14 @@ pub fn find_window(wanted: &str) -> Option<Window> {
     Some(window.0 as Window)
 }
 
+/// Where the pointer is. When Windows will not say (a secure screen, an app run as
+/// administrator in front), somewhere that is never the stop corner.
 pub fn cursor() -> (i32, i32) {
     let mut point = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut point);
+    match unsafe { GetCursorPos(&mut point) } {
+        Ok(()) => (point.x, point.y),
+        Err(_) => (-1, -1),
     }
-    (point.x, point.y)
 }
 
 static HANDS: AtomicBool = AtomicBool::new(false);

@@ -229,6 +229,14 @@ pub fn how(program: &str, what: &str) -> Option<How> {
     app.has.iter().find(|(names, _)| names.iter().any(&known)).map(|(_, how)| *how)
 }
 
+/// What the app in front can do, one name for each thing.
+pub fn features(program: &str) -> Vec<&'static str> {
+    APPS.iter()
+        .find(|a| a.programs.contains(&program))
+        .map(|a| a.has.iter().map(|(names, _)| names[0]).collect())
+        .unwrap_or_default()
+}
+
 /// What follows the asking words.
 fn wanted<'a, 'b>(said: &'a [&'b str]) -> Option<&'a [&'b str]> {
     ASKS.iter().find_map(|ask| {

@@ -309,6 +309,11 @@ impl Brain {
         Ok(serde_json::from_str(text).ok())
     }
 
+    /// The whole reply, never streamed, so that log probabilities come back with it.
+    pub fn complete(&self, body: &Value) -> Result<Value> {
+        self.send_to("/v1/chat/completions", body)
+    }
+
     /// What was meant by words the grammar does not know; `body` is from `route::request`.
     pub fn route(&self, body: &Value) -> Result<String> {
         let reply = self.send(body)?;

@@ -19,7 +19,7 @@ use crate::platform::{self, Control, Screen, Window};
 use crate::settle::Watch;
 use crate::tree::{Found, Tree};
 use crate::vision::Vision;
-use crate::{app_win, config, desktop, dictation, ears, files, know, models, route};
+use crate::{app_win, choose, config, desktop, dictation, ears, files, know, models, route, shortcuts};
 use crate::{harness, logs};
 
 mod assist;
@@ -96,6 +96,16 @@ struct Here {
     command: Command,
     seen: Option<Vec<u8>>, // pixels of a target found in a screenshot
     opens: bool,           // a file or folder to open, with a double click
+}
+
+/// What the model chose for words the grammar was unsure of.
+enum Chosen {
+    Here(Here),
+    Steps(Vec<Step>),
+    /// Only talk.
+    Talk,
+    /// A question was asked, or the words changed: nothing more to do with these.
+    Asked,
 }
 
 enum Work {
@@ -310,23 +320,19 @@ impl Agent {
             snapshot.tree = Arc::new(tree.unwrap_or_default());
             snapshot.seen = ticket;
             self.fresh.notify_all();
-            if snapshot.window.is_some() {
+            if let Some(window) = snapshot.window {
+                let program = app_win::exe_name(window).unwrap_or_default();
+                shortcuts::learn(&program, &snapshot.tree.controls(500), self.options.history);
                 self.warm.put(planner::listing(&planner::select(&snapshot.tree.controls(500), "", 80)));
             }
         }
     }
 
     // ------------------------------------------------------------------- intent
-    /// Speaker started or resumed: anything planned from earlier words is void.
+    /// Sound that may be speech: the window is read now, to be ready for the words.
+    /// Nothing is called off until words are heard; a cough, a door or a voice across
+    /// the room has none, and must not stop what is running.
     pub fn on_speech(&self) {
-        {
-            let mut intent = self.intent.lock().unwrap();
-            // A finished command is not called off by whatever is heard next, which may
-            // be nobody speaking to us. While something runs or waits, it still is.
-            if intent.finished != intent.version || self.busy.load(Ordering::SeqCst) > 0 {
-                self.bump(&mut intent);
-            }
-        }
         *self.heard_at.lock().unwrap() = (self.glance(), Some(Instant::now()));
     }
 
@@ -564,7 +570,28 @@ impl Agent {
             let parts = parts.contains(" and ") || parts.contains(" then ");
             // A correction names two things: the grammar would take the wrong one.
             let correcting = !self.dictating.load(Ordering::SeqCst) && intent::corrects(&words);
+            // What the grammar is unsure of, the model chooses from what can be done here.
+            let choosing = !correcting && !parts && self.options.anywhere && !Tree::exact_only(&words);
+            let chosen = match &known {
+                Some(steps) if intent::confident(steps) && !correcting => None,
+                _ if task && (parts || crate::flows::find(&words).is_some()) => None,
+                _ if choosing => self.choose(version, &words, known.is_some(), ticket),
+                _ => None,
+            };
+            let chosen = match chosen {
+                Some(Chosen::Here(here)) => {
+                    self.deliver(Plan { version, work: Work::Here(here) });
+                    continue;
+                }
+                Some(Chosen::Asked) => continue,
+                other => other,
+            };
             let steps = match known {
+                _ if matches!(chosen, Some(Chosen::Talk)) => None,
+                _ if chosen.is_some() => match chosen {
+                    Some(Chosen::Steps(steps)) => Some(steps),
+                    _ => None,
+                },
                 Some(steps) if intent::confident(&steps) && !correcting => Some(steps),
                 _ if task && (parts || crate::flows::find(&words).is_some()) => None,
                 known => {
@@ -608,7 +635,16 @@ impl Agent {
             let steps = self.to_the_right_person(steps, &words, ticket);
             let work = match steps.as_slice() {
                 [Step::Screen(said)] => self.on_screen(version, said, ticket),
-                [Step::Open(name)] if self.is_on_screen(name, ticket) => self.on_screen(version, &words, ticket),
+                // "Open terminal" where there is a Terminal menu: the app's own terminal,
+                // the menu, or the app called that; the model chooses.
+                [Step::Open(name)] if self.is_on_screen(name, ticket) => {
+                    match self.choose(version, &words, true, ticket) {
+                        Some(Chosen::Here(here)) => Some(Work::Here(here)),
+                        Some(Chosen::Steps(steps)) => Some(Work::Steps(steps)),
+                        Some(Chosen::Asked) => None,
+                        _ => self.on_screen(version, &words, ticket),
+                    }
+                }
                 _ => {
                     self.log("planned", json!({"action": "steps", "steps": format!("{steps:?}"), "ms": 0}));
                     Some(Work::Steps(steps))
@@ -673,6 +709,87 @@ impl Agent {
         let steps = route::steps(&reply, words, sure);
         self.log("routed", json!({"reply": reply, "kept": steps.is_some(), "ms": start.elapsed().as_millis() as u64}));
         steps
+    }
+
+    /// The model names what is meant, then picks it from what can be done here: the
+    /// controls on screen, the app's features, apps the words name, common keys.
+    /// `None` when it cannot be asked or picks nothing while the grammar heard a request.
+    fn choose(&self, version: u64, words: &str, sure: bool, ticket: u64) -> Option<Chosen> {
+        let start = Instant::now();
+        let (window, tree) = self.view(ticket);
+        let front = window.map(platform::title_of).unwrap_or_default();
+        // What was just done, for "send it", "answer him", "the other one".
+        let last = self.last.lock().unwrap().clone().filter(|(when, _)| when.elapsed() < MEMORY);
+        let last = last.map_or(String::new(), |(_, steps)| steps.iter().map(doing).collect::<Vec<_>>().join(", "));
+        let reply = self.brain.route(&choose::naming(&front, &last, words)).inspect_err(|e| {
+            self.log("error", json!({"choose": e.to_string()}));
+        });
+        let Some(hints) = choose::named(&reply.ok()?) else {
+            self.log("chose", json!({"talk": true, "ms": start.elapsed().as_millis() as u64}));
+            return (!sure).then_some(Chosen::Talk);
+        };
+        if !self.current(version) {
+            return Some(Chosen::Asked); // newer words: nothing to do with these
+        }
+        let controls = if window.is_some() { tree.controls(500) } else { Vec::new() };
+        let program = window.and_then(app_win::exe_name).unwrap_or_default();
+        let features = know::features(&program);
+        shortcuts::learn(&program, &controls, self.options.history);
+        let learned = shortcuts::known(&program);
+        // Apps or sites that the words, or the model's names for them, call by name.
+        let named: Vec<String> = format!("{words} {hints}")
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() > 2)
+            .take(12)
+            .filter(|w| desktop::resolve(w).is_some())
+            .map(str::to_string)
+            .fold(Vec::new(), |mut all, w| {
+                if !all.contains(&w) && all.len() < 3 {
+                    all.push(w);
+                }
+                all
+            });
+        let options = choose::options(&controls, &features, &learned, &named, words, &hints);
+        let reply = self.brain.complete(&choose::picking(&front, &last, words, &options)).inspect_err(|e| {
+            self.log("error", json!({"choose": e.to_string()}));
+        });
+        let (n, sure_of_it, second) = choose::picked(&reply.ok()?, options.len())?;
+        let pick = &options[n - 1];
+        self.log(
+            "chose",
+            json!({"names": hints.trim(), "pick": pick.text, "sure": (sure_of_it * 100.0).round() / 100.0,
+                "listed": options.len(), "ms": start.elapsed().as_millis() as u64}),
+        );
+        if !self.current(version) {
+            return Some(Chosen::Asked);
+        }
+        // Two controls the model could not tell apart: the person says which.
+        if let (true, Some(other), choose::Act::Press(first)) = (sure_of_it < 0.5, second, &pick.act) {
+            if let choose::Act::Press(next) = &options[other - 1].act {
+                if self.settled(version) {
+                    self.ask_which(words, vec![first.clone(), next.clone()]);
+                }
+                return Some(Chosen::Asked);
+            }
+        }
+        Some(match &pick.act {
+            choose::Act::Press(control) => {
+                let window = window?;
+                let opens = control.kind == "listitem" && intent::opens(words) && desktop::is_folder_window(window);
+                Chosen::Here(Here { window, command: click(control.clone()), seen: None, opens })
+            }
+            choose::Act::Feature(name) => {
+                Chosen::Steps(vec![Step::Feature { app: String::new(), what: (*name).into(), said: words.into() }])
+            }
+            choose::Act::Shortcut(learned) => {
+                Chosen::Steps(learned.keys.iter().map(|keys| Step::Keys(learned.name, keys)).collect())
+            }
+            choose::Act::Open(name) => Chosen::Steps(vec![Step::Open(name.clone())]),
+            choose::Act::Do(steps) => Chosen::Steps(steps.clone()),
+            choose::Act::Nothing if sure => return None,
+            choose::Act::Nothing => Chosen::Talk,
+        })
     }
 
     /// Something in the window: from its tree, or else from a picture of it.
@@ -821,12 +938,16 @@ impl Agent {
             let done = match &plan.work {
                 Work::Steps(steps) => steps.clone(),
                 Work::Task(_) => Vec::new(),
-                Work::Here(here) => match here.command.action {
-                    Action::Scroll { up } => vec![Step::Screen(format!("scroll {}", if up { "up" } else { "down" }))],
+                Work::Here(here) => match (&here.command.action, &here.command.target) {
+                    (Action::Scroll { up }, _) => {
+                        vec![Step::Screen(format!("scroll {}", if *up { "up" } else { "down" }))]
+                    }
+                    (Action::Click, Some(target)) => vec![Step::Screen(format!("click {}", target.name))],
                     _ => Vec::new(),
                 },
             };
             let result = match plan.work {
+                _ if platform::killed() => Err("stopped by the screen corner or Ctrl+Alt+Q"),
                 _ if !wanted() => Err("words changed"),
                 Work::Here(here) => self.carry_out(here, &|| self.current(plan.version), &screen, &cursor, &mut field),
                 Work::Steps(steps) => self.follow(&steps, &wanted, &screen, &cursor, &mut field),
@@ -1534,6 +1655,10 @@ impl Agent {
                 }
             }
             Step::Keys(name, keys) => {
+                // What was typed has been sent with Enter; it is no longer there to take back.
+                if *keys == [0x0D] {
+                    self.written.lock().unwrap().take();
+                }
                 let window = front()?;
                 desktop::bring_front(window);
                 if ["copy", "cut"].contains(name) {
@@ -1591,9 +1716,18 @@ impl Agent {
         if !desktop::bring_front(window) || !screen.typing() {
             return Err("click in the box I typed in, then ask again");
         }
-        let before = screen.focused_text().ok_or("I cannot read that box, so I deleted nothing")?;
-        let (rest, count) = take_back(&before, gone)
-            .ok_or("the text has changed since I typed it. Select what to delete, or say undo")?;
+        let before = screen.focused_text();
+        let Some((rest, count)) = before.as_deref().and_then(|b| take_back(b, gone)) else {
+            // A terminal and some apps cannot be read back. If nobody has touched the
+            // keyboard or mouse since it was typed, the cursor is still where it ended.
+            if platform::hands_on() {
+                return Err("you typed or clicked since, so I deleted nothing. Say undo instead");
+            }
+            for _ in 0..gone.chars().count() {
+                platform::chord(&[0x08]);
+            }
+            return Ok(());
+        };
         platform::chord(&[0x11, 0x23]); // to the end of the text
         for _ in 0..count {
             platform::chord(&[0x08]);
@@ -1617,6 +1751,8 @@ impl Agent {
             _ => Vec::new(),
         };
         let text = dictation::join(pieces.last().map(String::as_str), &dictation::tidy(raw));
+        // From now on, whether the person touches anything tells if this can be taken back.
+        platform::watch_hands();
         for (i, line) in text.split('\n').enumerate() {
             if i > 0 {
                 platform::chord(&[0x10, 0x0D]); // Shift+Enter: a bare Enter sends in chat apps

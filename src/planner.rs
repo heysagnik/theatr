@@ -32,7 +32,7 @@ pub struct Command {
 /// Deleting, sending and paying wait for the user.
 pub fn risky(name: &str) -> bool {
     name.split(|c: char| !c.is_alphanumeric()).any(|word| {
-        ["delete", "remove", "send", "discard", "buy", "pay", "submit", "format", "uninstall", "terminal"]
+        ["delete", "remove", "send", "discard", "buy", "pay", "submit", "format", "uninstall"]
             .iter()
             .any(|r| word.eq_ignore_ascii_case(r))
     })
