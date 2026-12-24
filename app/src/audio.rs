@@ -70,8 +70,10 @@ pub fn read_wav(path: &Path) -> Result<Vec<f32>> {
             b"fmt " => rate = u32::from_le_bytes(body[4..8].try_into()?),
             b"data" => {
                 let samples: Vec<f32> = body
-                    .chunks_exact(2)
-                    .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| i16::from_le_bytes(*b) as f32 / 32768.0)
                     .collect();
                 let mut out = Vec::new();
                 Resampler::new(rate).push(&samples, &mut out);
@@ -131,18 +133,5 @@ mod tests {
             assert!((out.len() as i64 - RATE as i64).abs() <= 2, "{rate}: {}", out.len());
             assert!(out.iter().all(|s| (s - 0.5).abs() < 1e-4));
         }
-    }
-}
-
-#[cfg(test)]
-mod device {
-    use cpal::traits::{DeviceTrait, HostTrait};
-
-    /// What the default microphone delivers. Asks only; opens no stream.
-    #[test]
-    #[ignore]
-    fn describe() {
-        let device = cpal::default_host().default_input_device().expect("microphone");
-        println!("{:?}: {:?}", device.name(), device.default_input_config());
     }
 }

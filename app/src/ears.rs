@@ -8,9 +8,10 @@ use std::sync::mpsc::Receiver;
 
 use ort::session::Session;
 use ort::value::Tensor;
+use serde_json::{json, Value};
 
 use crate::models::Result;
-use crate::{audio, config};
+use crate::{audio, config, logs};
 
 pub const BLOCK: usize = 512; // 32 ms, the detector's window
 const HISTORY: usize = 16; // blocks the detector scores together
@@ -18,6 +19,68 @@ const CONTEXT: usize = 64;
 const PROBE_MS: u32 = 96;
 const END_MS: u32 = 320;
 const THRESHOLD: f32 = 0.5;
+/// Sound below this is not scored at all, however quiet the room.
+const SILENT: f32 = 0.0002;
+/// Below this a voice is faint: it may be the person on a microphone turned well down,
+/// or talk across the room, so the detector has to be surer before a sentence starts.
+const FAINT: f32 = 0.0015;
+const FAINT_THRESHOLD: f32 = 0.8;
+/// Quiet speech is raised to this level for the speech model, by no more than `GAIN`.
+const HEARD_AT: f32 = 0.1;
+const GAIN: f32 = 30.0;
+
+/// The utterance, loud enough for the speech model and for its 16-bit samples: one gain
+/// for all of it, so nothing pumps. Loud speech is left as it is.
+fn raised(audio: &[f32]) -> Vec<f32> {
+    let mut levels: Vec<f32> = audio.as_chunks::<BLOCK>().0.iter().map(|block| level(block)).collect();
+    levels.sort_by(f32::total_cmp);
+    let loud = levels.get(levels.len() * 95 / 100).copied().unwrap_or(0.0);
+    let peak = audio.iter().fold(0.0f32, |top, s| top.max(s.abs()));
+    let gain = (HEARD_AT / loud.max(1e-9)).min(GAIN).min(0.98 / peak.max(1e-9)).max(1.0);
+    audio.iter().map(|s| s * gain).collect()
+}
+
+fn level(block: &[f32]) -> f32 {
+    (block.iter().map(|s| s * s).sum::<f32>() / block.len().max(1) as f32).sqrt()
+}
+
+/// Sound above the room's that was not taken for speech. Noted so that a voice which
+/// goes unheard leaves a trace: levels and the detector's score only, no words or audio.
+#[derive(Default)]
+struct Rejected {
+    blocks: u32,
+    pause: u32,
+    loudest: f32,
+    score: f32,
+    since_note: u32,
+}
+
+impl Rejected {
+    /// One block outside an utterance. Returns what to note once the sound is over.
+    fn hear(&mut self, level: f32, room: f32, score: f32) -> Option<Value> {
+        self.since_note = self.since_note.saturating_add(1);
+        if level > (room * 1.6).max(SILENT) {
+            self.blocks += 1;
+            self.pause = 0;
+            self.loudest = self.loudest.max(level);
+            self.score = self.score.max(score);
+            return None;
+        }
+        self.pause += 1;
+        if self.blocks == 0 || self.pause < 10 {
+            return None;
+        }
+        let db = |x: f32| (200.0 * x.max(1e-6).log10()).round() / 10.0;
+        // Long enough to be a word, and not more than one line in five seconds.
+        let note = (self.blocks >= 6 && self.since_note > 156).then(|| {
+            json!({"level_db": db(self.loudest), "room_db": db(room), "detector": (self.score * 100.0).round() / 100.0,
+                "ms": self.blocks * 32})
+        });
+        let since_note = if note.is_some() { 0 } else { self.since_note };
+        *self = Rejected { since_note, ..Rejected::default() };
+        note
+    }
+}
 
 struct Vad(Session);
 
@@ -37,7 +100,7 @@ impl Vad {
     fn score(&mut self, history: &[f32]) -> Result<f32> {
         let width = BLOCK + CONTEXT;
         let mut input = vec![0f32; HISTORY * width];
-        for (i, block) in history.chunks_exact(BLOCK).enumerate() {
+        for (i, block) in history.as_chunks::<BLOCK>().0.iter().enumerate() {
             let row = &mut input[i * width..(i + 1) * width];
             if i > 0 {
                 row[..CONTEXT].copy_from_slice(&history[i * BLOCK - CONTEXT..i * BLOCK]);
@@ -84,6 +147,7 @@ impl Ears {
         let mut audio: Vec<f32> = Vec::new();
         let (mut silence, mut guess, mut utterance) = (0u32, None::<String>, 0u64);
         let mut floor = 0.01f32; // the room's background level
+        let mut rejected = Rejected { since_note: u32::MAX, ..Rejected::default() };
         for chunk in blocks {
             // An empty block: the microphone was closed or opened. Nothing heard
             // before belongs with what comes after.
@@ -99,17 +163,31 @@ impl Ears {
                 let block: Vec<f32> = pending.drain(..BLOCK).collect();
                 history.drain(..BLOCK);
                 history.extend(&block);
-                let level = (block.iter().map(|s| s * s).sum::<f32>() / BLOCK as f32).sqrt();
+                let level = level(&block);
                 if level > 0.0 {
                     floor = level.min(floor * 1.002);
                 }
                 // Outside an utterance, a block no louder than the room needs no detector.
-                let quiet = audio.is_empty() && level < (floor * 1.6).min(0.008).max(0.0015);
-                let speaking = !quiet
-                    && self.vad.score(&history).unwrap_or_else(|e| {
+                let quiet = audio.is_empty() && level < (floor * 1.6).clamp(SILENT, 0.008);
+                let score = if quiet {
+                    0.0
+                } else {
+                    self.vad.score(&history).unwrap_or_else(|e| {
                         eprintln!("voice detector: {e}");
                         0.0
-                    }) > THRESHOLD;
+                    })
+                };
+                let needed = if audio.is_empty() && level < FAINT { FAINT_THRESHOLD } else { THRESHOLD };
+                let speaking = score > needed;
+                if audio.is_empty() && !speaking {
+                    if let Some(note) = rejected.hear(level, floor, score) {
+                        if !cfg!(test) {
+                            logs::note("sound-rejected", note);
+                        }
+                    }
+                } else {
+                    rejected.blocks = 0;
+                }
                 if speaking {
                     if audio.is_empty() {
                         utterance += 1;
@@ -126,7 +204,7 @@ impl Ears {
                     audio.extend(&block);
                     silence += BLOCK as u32 * 1000 / audio::RATE;
                     if silence >= PROBE_MS && guess.is_none() {
-                        let words = listener.transcribe(&audio);
+                        let words = listener.transcribe(&raised(&audio));
                         if !words.is_empty() {
                             listener.guess(utterance, &words);
                         }
@@ -142,6 +220,34 @@ impl Ears {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod levels {
+    use super::*;
+
+    fn tone(amplitude: f32) -> Vec<f32> {
+        (0..BLOCK * 20).map(|i| amplitude * (i as f32 * 0.2).sin()).collect()
+    }
+
+    #[test]
+    fn quiet_speech_is_raised_and_loud_speech_left_alone() {
+        let top = |x: &[f32]| x.iter().fold(0.0f32, |t, s| t.max(s.abs()));
+        assert!((top(&raised(&tone(0.01))) - 0.1414).abs() < 0.005);
+        assert_eq!(raised(&tone(0.5)), tone(0.5));
+        assert!((top(&raised(&tone(0.0005))) - 0.0005 * GAIN).abs() < 1e-4, "the gain is capped");
+        assert!(raised(&[0.0; BLOCK]).iter().all(|s| *s == 0.0));
+    }
+
+    #[test]
+    fn a_rejected_sound_is_noted_once_without_its_audio() {
+        let mut heard = Rejected { since_note: u32::MAX, ..Rejected::default() };
+        for _ in 0..10 {
+            assert_eq!(heard.hear(0.01, 0.001, 0.3), None);
+        }
+        let notes: Vec<Value> = (0..40).filter_map(|_| heard.hear(0.001, 0.001, 0.0)).collect();
+        assert_eq!(notes, vec![json!({"level_db": -40.0, "room_db": -60.0, "detector": 0.3_f32, "ms": 320})]);
     }
 }
 
@@ -187,7 +293,11 @@ mod first_word {
         let mut kept = Keep::default();
         Ears::new().unwrap().listen(receive, &mut kept);
         let head = &speech[..BLOCK];
-        let at = kept.0.windows(BLOCK).position(|w| w == head);
+        let loudest = |x: &[f32]| x.iter().fold(0.0f32, |top, s| top.max(s.abs()));
+        let at = kept.0.windows(BLOCK).position(|w| {
+            let gain = loudest(w) / loudest(head).max(1e-9);
+            w.iter().zip(head).all(|(a, b)| (a - b * gain).abs() < 1e-4)
+        });
         println!("first block of speech found at sample {at:?} of the audio transcribed ({} of {} samples)", kept.0.len(), speech.len());
         assert!(at.is_some(), "the start was cut off");
     }

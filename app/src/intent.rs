@@ -279,8 +279,16 @@ pub fn patience(words: &str) -> u32 {
         | "decrease" | "set" | "turn" | "switch" | "find" | "google" | "press" | "hit"]);
     let trailing = ["uh", "um", "uhh", "umm", "er"]
         .contains(&words.to_lowercase().trim_end_matches(|c: char| !c.is_alphabetic()).rsplit(' ').next().unwrap_or(""));
-    if bare || trailing || hanging.contains(last) && !words.trim_end().ends_with(['?', '!']) {
+    // "write a letter to the manager asking him ...": more is coming.
+    let open = ["about", "from", "at", "into", "regarding", "asking", "telling", "saying", "because", "but", "your",
+        "his", "their", "our"];
+    let asked = matches!(all.as_slice(), [.., "asking" | "telling" | "ask" | "tell", "him" | "her" | "them"]);
+    if bare || trailing || asked || (hanging.contains(last) || open.contains(last)) && !words.trim_end().ends_with(['?', '!']) {
         return 900;
+    }
+    // Something to be written is rarely said in one breath, and takes seconds to do anyway.
+    if matches!(said.first(), Some(&("write" | "draft" | "compose"))) && matches!(parse(words).as_deref(), Some([.., Step::Assist(_)])) {
+        return 1200;
     }
     match parse(words).as_deref() {
         // Dictation and searches pause between words.
@@ -2022,7 +2030,9 @@ mod tests {
     #[test]
     fn waits_for_the_rest_of_a_sentence() {
         for (words, ms) in [("Open Spotify and", 900), ("Search for", 900), ("Open.", 900), ("Minimize this, uh...", 900),
-            ("Increase the volume.", 200), ("Minimize the browser.", 200), ("Open Spotify.", 320), ("click save", 320)] {
+            ("Increase the volume.", 200), ("Minimize the browser.", 200), ("Open Spotify.", 320), ("click save", 320),
+            ("write an email", 1200), ("write a note to the manager asking him", 900), ("tell me about", 900),
+            ("click the", 900), ("open the file from", 900), ("scroll down", 320)] {
             assert_eq!(patience(words), ms, "{words}");
         }
     }
