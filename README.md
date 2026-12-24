@@ -52,7 +52,8 @@ The first start offers to download the models (2.59 GB).
 
 Your voice, your screen and what you type stay on your computer. Theatr goes online only to
 download its models during setup, and to check for updates when you press the button. Web searches
-open in your own browser. Logs stay on your computer for seven days.
+open in your own browser. Logs stay on your computer for seven
+days, in `%LOCALAPPDATA%\theatr\logs`.
 
 ## Limits
 
