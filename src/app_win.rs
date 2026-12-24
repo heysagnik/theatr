@@ -30,8 +30,12 @@ pub fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
 
 /// Starts a program and lets it be. The real reason is logged when it will not start.
 pub fn launch(program: impl AsRef<std::ffi::OsStr>, arg: impl AsRef<std::ffi::OsStr>) -> bool {
+    launch_with(program, &[arg.as_ref()])
+}
+
+pub fn launch_with(program: impl AsRef<std::ffi::OsStr>, args: &[&std::ffi::OsStr]) -> bool {
     let program = program.as_ref();
-    match quiet(program).arg(arg).spawn() {
+    match quiet(program).args(args).spawn() {
         Ok(_) => true,
         Err(e) => {
             let name = Path::new(program).file_name().unwrap_or(program).to_string_lossy().into_owned();
@@ -95,6 +99,11 @@ pub fn open(what: impl AsRef<std::ffi::OsStr>) -> bool {
 
 /// "notepad.exe" for a window, lower case.
 pub fn exe_name(window: isize) -> Option<String> {
+    Some(exe_path(window)?.rsplit('\\').next()?.to_lowercase())
+}
+
+/// The program file a window belongs to.
+pub fn exe_path(window: isize) -> Option<String> {
     unsafe {
         let mut pid = 0;
         GetWindowThreadProcessId(HWND(window as *mut _), Some(&mut pid));
@@ -104,8 +113,7 @@ pub fn exe_name(window: isize) -> Option<String> {
         let result = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(text.as_mut_ptr()), &mut length);
         let _ = CloseHandle(process);
         result.ok()?;
-        let path = String::from_utf16_lossy(&text[..length as usize]);
-        Some(path.rsplit('\\').next()?.to_lowercase())
+        Some(String::from_utf16_lossy(&text[..length as usize]))
     }
 }
 

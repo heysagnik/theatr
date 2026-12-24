@@ -1079,16 +1079,24 @@ impl Agent {
                 }
                 format!("Opened {name}")
             }
-            Step::Open(name) if name == "private window" => {
-                desktop::open_private()?;
-                "Opened a private window".to_string()
-            }
+            Step::Open(name) if name == "private window" => desktop::open_private(alive)?.to_string(),
             Step::Open(name) | Step::Window(Verb::Restore | Verb::Focus, Who::App(name)) => {
                 match desktop::open_named(screen, name, alive) {
                     Ok(_) => format!("Opened {name}"),
                     Err(reason) if reason != "unknown" => return Err(reason),
                     Err(_) => {
                         let said = format!("open {name}");
+                        // Nothing is called that. An app that sounds like it was probably
+                        // misheard, unless the screen shows something of that very name.
+                        let shown = || {
+                            let controls =
+                                front().and_then(|w| screen.controls(w, 500).map_err(|_| "")).unwrap_or_default();
+                            planner::obvious(&format!("click {name}"), &controls).is_some()
+                        };
+                        if let Some(app) = desktop::sounds_like(name).filter(|_| !shown()) {
+                            desktop::open_named(screen, &app, alive)?;
+                            return Ok(Some(format!("Opened {app}")));
+                        }
                         self.find_and_do(&said, patience, alive, screen, cursor, field)?;
                         return Ok(None);
                     }

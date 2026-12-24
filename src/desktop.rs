@@ -1,7 +1,7 @@
 //! Windows itself: finding, opening and moving windows, sound, media, the browser.
 //! All calls come from one thread that has already called `Screen::new()`.
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::core::{w, BOOL, BSTR, GUID, HSTRING, PCWSTR};
@@ -14,11 +14,15 @@ use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::{
+    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, SHGetKnownFolderItem, KF_FLAG_DEFAULT, SIGDN,
+    SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::drive;
@@ -138,6 +142,15 @@ fn aliases(name: &str) -> Option<&'static [&'static str]> {
 
 /// The open window that `name` means. Front-most wins; minimized ones count.
 pub fn find_app(name: &str) -> Option<Win> {
+    find_program_window(name).or_else(|| {
+        let name = spaced(name).trim().to_string();
+        let named = aliases(&name).is_none() && name != "browser" && name != "web browser";
+        windows().into_iter().find(|w| named && !BROWSERS.contains(&w.exe.as_str()) && has_words(&w.title, &name))
+    })
+}
+
+/// A window of the program itself, not one that only has the name in its title.
+fn find_program_window(name: &str) -> Option<Win> {
     let name = spaced(name).trim().to_string();
     let mut list = windows();
     let at = if name == "browser" || name == "web browser" {
@@ -151,9 +164,7 @@ pub fn find_app(name: &str) -> Option<Win> {
             exes.contains(&w.exe.as_str()) && (w.exe != "explorer.exe" || class(w.window) == "CabinetWClass")
         })
     } else {
-        list.iter()
-            .position(|w| has_words(w.exe.trim_end_matches(".exe"), &name))
-            .or_else(|| list.iter().position(|w| !BROWSERS.contains(&w.exe.as_str()) && has_words(&w.title, &name)))
+        list.iter().position(|w| has_words(w.exe.trim_end_matches(".exe"), &name))
     };
     at.map(|i| list.swap_remove(i))
 }
@@ -196,11 +207,52 @@ pub fn default_browser() -> Option<(String, PathBuf)> {
         .clone()
 }
 
+// ---- private windows ----
+
+/// Private windows whose title no longer says so: Chrome stops after the first page.
+static PRIVATE: Mutex<Vec<platform::Window>> = Mutex::new(Vec::new());
+
+fn private_flag(exe: &str) -> Option<&'static str> {
+    Some(match exe {
+        "msedge.exe" => "--inprivate",
+        "firefox.exe" => "-private-window",
+        "opera.exe" => "--private",
+        "chrome.exe" | "brave.exe" | "vivaldi.exe" => "--incognito",
+        _ => return None,
+    })
+}
+
+/// The browser's own mark, not a page that is about private windows.
+fn says_private(exe: &str, title: &str) -> bool {
+    match exe {
+        "msedge.exe" => title.contains(" - [InPrivate] - "),
+        "firefox.exe" => title.ends_with("Private Browsing"),
+        "chrome.exe" => title == "New Incognito Tab - Google Chrome",
+        "brave.exe" => title == "New Private Tab - Brave",
+        "opera.exe" => title.ends_with("(Private)"),
+        _ => false,
+    }
+}
+
+fn is_private(w: &Win) -> bool {
+    let mut known = PRIVATE.lock().unwrap();
+    if says_private(&w.exe, &w.title) && !known.contains(&w.window) {
+        known.push(w.window);
+    }
+    is_browser(&w.exe) && known.contains(&w.window)
+}
+
+/// The private window being browsed in: the browser window used last, if it is one.
+fn browsing_privately() -> Option<Win> {
+    windows().into_iter().find(|w| is_browser(&w.exe) && !w.minimized).filter(is_private)
+}
+
 fn web_address(url: &str) -> bool {
     url.starts_with("https://") || url.starts_with("http://")
 }
 
-/// Hand a web address to the default browser as one argument, never through a shell.
+/// Hand a web address to the browser as one argument, never through a shell. Someone
+/// browsing privately stays private: it never lands in an ordinary window instead.
 fn open_url(url: &str) -> bool {
     if !web_address(url) {
         return false;
@@ -209,6 +261,10 @@ fn open_url(url: &str) -> bool {
     if crate::fence::on() {
         let (exe, args) = crate::fence::browser();
         return app_win::quiet(exe).args(args).arg(url).spawn().is_ok();
+    }
+    if let Some(w) = browsing_privately() {
+        let (Some(path), Some(flag)) = (app_win::exe_path(w.window), private_flag(&w.exe)) else { return false };
+        return app_win::launch_with(path, &[flag.as_ref(), url.as_ref()]);
     }
     match default_browser() {
         Some((_, path)) => app_win::launch(path, url),
@@ -367,31 +423,136 @@ fn system_place(name: &str) -> Option<&'static str> {
     })
 }
 
-/// Start menu shortcuts as (lower-case name, path), read once.
-fn shortcuts() -> &'static [(String, PathBuf)] {
-    static INDEX: OnceLock<Vec<(String, PathBuf)>> = OnceLock::new();
-    INDEX.get_or_init(|| {
-        let mut folders: Vec<PathBuf> = ["APPDATA", "ProgramData"]
-            .iter()
-            .filter_map(std::env::var_os)
-            .map(|root| PathBuf::from(root).join(r"Microsoft\Windows\Start Menu\Programs"))
-            .collect();
-        let mut found = Vec::new();
-        while let Some(folder) = folders.pop() {
-            for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    folders.push(path);
-                } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
-                    let name = path.file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
-                    if !name.contains("uninstall") {
-                        found.push((name, path));
-                    }
+/// What can be started by name: (lower-case name, what to open).
+#[derive(Default)]
+struct Apps {
+    shortcuts: Vec<(String, PathBuf)>,
+    /// Apps Windows lists that have no shortcut, as those from the Store.
+    listed: Vec<(String, PathBuf)>,
+}
+
+/// Read once, and again at `fresh` when that was a while ago: an app may be new.
+fn apps(fresh: bool) -> Arc<Apps> {
+    static INDEX: Mutex<Option<(Instant, Arc<Apps>)>> = Mutex::new(None);
+    let mut index = INDEX.lock().unwrap();
+    if let Some((read, apps)) = index.as_ref() {
+        if !fresh || read.elapsed() < Duration::from_secs(30) {
+            return apps.clone();
+        }
+    }
+    let shortcuts = shortcuts();
+    let mut listed = listed_apps().unwrap_or_default();
+    listed.retain(|(name, _)| !name.contains("uninstall") && !shortcuts.iter().any(|(n, _)| n == name));
+    let apps = Arc::new(Apps { shortcuts, listed });
+    *index = Some((Instant::now(), apps.clone()));
+    apps
+}
+
+/// The Apps folder: everything the Start menu shows.
+fn listed_apps() -> windows::core::Result<Vec<(String, PathBuf)>> {
+    let text = |item: &IShellItem, form: SIGDN| unsafe {
+        let raw = item.GetDisplayName(form).ok()?;
+        let text = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.0 as *const _));
+        text
+    };
+    let mut found = Vec::new();
+    unsafe {
+        let folder: IShellItem = SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)?;
+        let items: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
+        loop {
+            let mut one = [None];
+            if items.Next(&mut one, None).is_err() {
+                break;
+            }
+            let [Some(item)] = one else { break };
+            if let (Some(name), Some(id)) = (text(&item, SIGDN_NORMALDISPLAY), text(&item, SIGDN_PARENTRELATIVEPARSING))
+            {
+                found.push((name.to_lowercase(), format!(r"shell:AppsFolder\{id}").into()));
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn shortcuts() -> Vec<(String, PathBuf)> {
+    let mut folders: Vec<PathBuf> = ["APPDATA", "ProgramData"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(|root| PathBuf::from(root).join(r"Microsoft\Windows\Start Menu\Programs"))
+        .collect();
+    let mut found = Vec::new();
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+                let name = path.file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
+                if !name.contains("uninstall") {
+                    found.push((name, path));
                 }
             }
         }
-        found
-    })
+    }
+    found
+}
+
+/// "help" is a menu, not the app "Get Help": one word has to be the whole name.
+fn names_listed(app: &str, wanted: &str) -> bool {
+    let (app, wanted) = (spaced(app), spaced(wanted));
+    app == wanted || (wanted.split_whitespace().count() > 1 && app.contains(&wanted))
+}
+
+/// How a word sounds, roughly: its consonants, with those easily confused made one.
+fn sound(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.to_lowercase().chars() {
+        let c = match c {
+            'c' | 'k' | 'q' => 'k',
+            'd' | 't' => 't',
+            'b' | 'p' => 'p',
+            'f' | 'v' => 'f',
+            's' | 'z' => 's',
+            'g' | 'j' => 'g',
+            'l' | 'm' | 'n' | 'r' | 'x' => c,
+            'a' | 'e' | 'i' | 'o' | 'u' if out.is_empty() => 'a',
+            _ => continue,
+        };
+        if !out.ends_with(c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The one app whose name sounds like what was heard ("cloud" for Claude).
+fn best_sound(names: &[&str], heard: &str) -> Option<usize> {
+    let wanted = sound(heard);
+    if wanted.len() < 3 {
+        return None;
+    }
+    let near = |n: &str| n.len().abs_diff(heard.len()) <= 2 && sound(n) == wanted;
+    let found: Vec<usize> = (0..names.len()).filter(|&i| near(names[i])).collect();
+    found.first().copied().filter(|&i| found.iter().all(|&j| names[j] == names[i]))
+}
+
+/// An installed app that sounds like `name`, when nothing is called that.
+pub fn sounds_like(name: &str) -> Option<String> {
+    let apps = apps(false);
+    let names: Vec<&str> = apps.shortcuts.iter().chain(&apps.listed).map(|(n, _)| n.as_str()).collect();
+    best_sound(&names, name).map(|i| names[i].to_string())
+}
+
+/// "claude c-l-a-u-d" is a name and its spelling; "c-l-a-u-d-e" alone is the name.
+fn unspelled(name: &str) -> String {
+    let spelled = |w: &str| w.split('-').count() > 2 && w.split('-').all(|p| p.chars().count() == 1);
+    let rest: Vec<&str> = name.split_whitespace().filter(|w| !spelled(w)).collect();
+    if rest.is_empty() {
+        name.replace('-', "")
+    } else {
+        rest.join(" ")
+    }
 }
 
 fn program(name: &str) -> Option<(String, PathBuf)> {
@@ -407,7 +568,12 @@ fn program(name: &str) -> Option<(String, PathBuf)> {
         return None;
     }
     // Whole words only: "code" must not start "Unicode". The shortest name wins.
-    let best = shortcuts().iter().filter(|(n, _)| has_words(n, &wanted)).min_by_key(|(n, _)| n.len());
+    let find = |apps: &Apps| {
+        let shortcut = apps.shortcuts.iter().filter(|(n, _)| has_words(n, &wanted));
+        let listed = apps.listed.iter().filter(|(n, _)| names_listed(n, &wanted));
+        shortcut.chain(listed).min_by_key(|(n, _)| n.len()).cloned()
+    };
+    let best = find(&apps(false));
     // Some of Windows' own apps have no shortcut to find.
     let builtin = match wanted.as_str() {
         "notepad" => Some("notepad.exe"),
@@ -418,7 +584,8 @@ fn program(name: &str) -> Option<(String, PathBuf)> {
         "terminal" => Some("wt.exe"),
         _ => None,
     };
-    best.cloned().or_else(|| builtin.map(|exe| (wanted, exe.into())))
+    let known = best.or_else(|| builtin.map(|exe| (wanted.clone(), exe.into())));
+    known.or_else(|| find(&apps(true)))
 }
 
 /// What `name` stands for. Only looks; changes nothing.
@@ -445,8 +612,11 @@ pub fn resolve(name: &str) -> Option<Place> {
     if let Some(url) = domain(&name) {
         return Some(Place::Site { name: name.replace(" dot ", "."), url });
     }
-    find_app(&name)
+    // An installed app called exactly that comes before a window that only mentions it.
+    find_program_window(&name)
         .map(Place::Window)
+        .or_else(|| program(&name).filter(|(n, _)| *n == name).map(|(_, path)| Place::Program(path)))
+        .or_else(|| find_app(&name).map(Place::Window))
         .or_else(|| program(&name).map(|(_, path)| Place::Program(path)))
         // No Outlook on this computer: the web one.
         .or_else(|| (name == "outlook").then(|| resolve("outlook mail")).flatten())
@@ -577,16 +747,17 @@ fn tab_matches(site: &str, tab: &str) -> bool {
     }
 }
 
-/// The default browser's window and tab that already show this site.
+/// The window and tab that already show this site: a private one only while browsing privately.
 fn site_tab(screen: &platform::Screen, site: &str) -> Option<(platform::Window, IUIAutomationElement)> {
-    let (exe, _) = default_browser()?;
+    let private = browsing_privately();
+    let exe = private.as_ref().map(|w| w.exe.clone()).or_else(|| default_browser().map(|(exe, _)| exe))?;
     // While a song plays, Spotify's tab is named "song • artist" and nothing else.
     let songs: Vec<String> = if site == "spotify" {
         sessions().iter().filter_map(|s| Some(format!("{} • {}", title(s)?, artist(s)?))).collect()
     } else {
         Vec::new()
     };
-    for window in windows().into_iter().filter(|w| w.exe == exe) {
+    for window in windows().into_iter().filter(|w| w.exe == exe && is_private(w) == private.is_some()) {
         for tab in tabs(screen, window.window) {
             let name = name_of(&tab);
             if tab_matches(site, tab_name(&name)) || songs.iter().any(|s| name.starts_with(s.as_str())) {
@@ -633,7 +804,7 @@ pub fn open_named(
     name: &str,
     alive: &dyn Fn() -> bool,
 ) -> Result<(platform::Window, String), &'static str> {
-    let name = name.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
+    let name = unspelled(&name.trim().trim_end_matches(['.', '!', '?']).to_lowercase());
     if let Some(place) = resolve(&name) {
         return Ok((go(screen, &place, alive)?, name));
     }
@@ -651,17 +822,32 @@ pub fn open_new(name: &str) -> Result<(), &'static str> {
     open_url(&url).then_some(()).ok_or("the browser would not open")
 }
 
-/// A private window of the default browser, whatever is in front.
-pub fn open_private() -> Result<(), &'static str> {
+/// The private window there is, if it is behind another; else a new one of the default browser.
+pub fn open_private(alive: &dyn Fn() -> bool) -> Result<&'static str, &'static str> {
+    if browsing_privately().is_none() {
+        if let Some(w) = windows().into_iter().find(is_private) {
+            return bring_front(w.window)
+                .then_some("Switched to your private window")
+                .ok_or("your private window would not come forward");
+        }
+    }
     let (exe, path) = default_browser().ok_or("there is no default browser")?;
-    let flag = match exe.as_str() {
-        "msedge.exe" => "--inprivate",
-        "firefox.exe" => "-private-window",
-        "opera.exe" => "--private",
-        "chrome.exe" | "brave.exe" | "vivaldi.exe" => "--incognito",
-        _ => return Err("I do not know how to open a private window in your browser"),
-    };
-    app_win::launch(path, flag).then_some(()).ok_or("the browser would not open")
+    let flag = private_flag(&exe).ok_or("I do not know how to open a private window in your browser")?;
+    let before: Vec<platform::Window> = windows().iter().map(|w| w.window).collect();
+    if !app_win::launch(path, flag) {
+        return Err("the browser would not open");
+    }
+    // Seen to open, so that what is asked next goes there.
+    let start = Instant::now();
+    while alive() && start.elapsed() < Duration::from_secs(6) {
+        std::thread::sleep(POLL);
+        if let Some(w) = windows().into_iter().find(|w| w.exe == exe && !before.contains(&w.window)) {
+            PRIVATE.lock().unwrap().push(w.window);
+            bring_front(w.window);
+            return Ok("Opened a private window");
+        }
+    }
+    Err("the private window did not open in time")
 }
 
 // ---- going there ----
@@ -682,7 +868,10 @@ pub fn go(
                 }
                 return Ok(window);
             }
-            let exe = default_browser().map(|(exe, _)| exe).ok_or("there is no default browser")?;
+            let exe = browsing_privately()
+                .map(|w| w.exe)
+                .or_else(|| default_browser().map(|(exe, _)| exe))
+                .ok_or("there is no default browser")?;
             let browser = || windows().into_iter().filter(|w| w.exe == exe);
             let before: Vec<(platform::Window, String)> = browser().map(|w| (w.window, w.title)).collect();
             if !open_url(url) {
@@ -1833,6 +2022,76 @@ mod tests {
         assert!(!tab_matches("x", "3 x 4 table"));
         assert_eq!(program_of(r#""C:\a b\msedge.exe" -- "%1""#), Some(r"C:\a b\msedge.exe"));
         assert_eq!(program_of(r"C:\a\b.EXE %1"), Some(r"C:\a\b.EXE"));
+    }
+
+    #[test]
+    fn private_windows_are_told_by_the_browsers_own_mark() {
+        assert!(says_private("msedge.exe", "New InPrivate tab - [InPrivate] - Microsoft Edge Beta"));
+        assert!(says_private("msedge.exe", "YouTube and 1 more page - [InPrivate] - Microsoft Edge"));
+        assert!(says_private("chrome.exe", "New Incognito Tab - Google Chrome"));
+        assert!(!says_private("msedge.exe", "What is InPrivate browsing? - Profile 1 - Microsoft Edge"));
+        assert!(!says_private("chrome.exe", "How to open an Incognito Tab - Google Chrome"));
+        assert!(!says_private("code.exe", "a - [InPrivate] - b"));
+    }
+
+    #[test]
+    fn apps_are_found_by_name_or_sound() {
+        let names = ["claude", "calculator", "snipping tool", "slack", "code"];
+        assert_eq!(best_sound(&names, "cloud"), Some(0));
+        assert_eq!(best_sound(&names, "clawed"), Some(0));
+        for other in ["clock", "close", "file", "help", "mail", "cat", "colander"] {
+            assert_eq!(best_sound(&names, other), None, "{other}");
+        }
+        assert_eq!(best_sound(&["claude", "clouds", "cloud"], "clawed"), None, "two fit: neither");
+        assert!(names_listed("claude", "claude") && names_listed("nvidia control panel", "control panel"));
+        assert!(!names_listed("get help", "help") && !names_listed("windows tools", "tools"));
+        assert_eq!(unspelled("claude c-l-a-u-d"), "claude");
+        assert_eq!(unspelled("c-l-a-u-d-e"), "claude");
+        assert_eq!(unspelled("wi-fi settings"), "wi-fi settings");
+    }
+
+    /// Opens a private window and a site in it, then closes that window only. Leaves the
+    /// mouse and keyboard alone; does nothing if a private window is already open.
+    #[test]
+    #[ignore]
+    fn live_private_stays_private() {
+        let screen = platform::Screen::new().unwrap();
+        if windows().iter().any(is_private) {
+            println!("skipped: a private window is open already");
+            return;
+        }
+        println!("{:?}", open_private(&|| true));
+        let opened = browsing_privately().expect("the private window is the one in use").window;
+        let went = open_named(&screen, "youtube", &|| true);
+        std::thread::sleep(Duration::from_secs(3));
+        let title = platform::title_of(opened);
+        let again = open_private(&|| true);
+        let one = windows().into_iter().filter(is_private).map(|w| w.window).collect::<Vec<_>>();
+        for window in &one {
+            unsafe { PostMessageW(Some(hwnd(*window)), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
+        }
+        println!(
+            "went to {went:?}, opened {opened}, now titled {title:?}; asked again: {again:?}, {} private",
+            one.len()
+        );
+        assert_eq!(went.unwrap().0, opened);
+        assert!(title.contains("YouTube") && title.contains("[InPrivate]"));
+    }
+
+    /// Reads the apps on this computer and starts none.
+    #[test]
+    #[ignore]
+    fn live_apps_listed() {
+        let _screen = platform::Screen::new().unwrap();
+        let start = Instant::now();
+        let all = apps(false);
+        println!("{} shortcuts, {} more listed, {:?}", all.shortcuts.len(), all.listed.len(), start.elapsed());
+        for name in ["microsoft store", "claude", "snipping tool", "media player", "calculator", "notepad"] {
+            println!("{name}: {:?}", program(name));
+            assert!(program(name).is_some(), "{name}");
+        }
+        println!("sounds like cloud: {:?}", sounds_like("cloud"));
+        assert!(program("help").is_none_or(|(n, _)| n != "get help"));
     }
 
     #[test]

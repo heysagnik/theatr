@@ -43,6 +43,16 @@ tabs, the master volume, and the system's media sessions. Spotify is always the 
 - "A bit more", "again" and "too much" refer to the last thing done, for 20 seconds. Closing and
   deleting are never repeated that way. "Clear it" means the text box used last.
 
+## Private windows and app names (`desktop.rs`)
+
+- If the browser window used last is private, sites and searches open there, and only private
+  tabs are looked through. Otherwise private tabs are left alone. Browsers are recognised by
+  their own mark in the title; Chrome drops it after the first page, so a Chrome window is only
+  known if Theatr opened it or saw it new.
+- Apps come from the Start menu shortcuts and the Apps folder, which also lists Store apps. An
+  app with exactly the name asked for comes before a window that only mentions it. If nothing
+  has the name, on screen either, the one app that sounds like it is opened ("cloud", Claude).
+
 ## Assistant tasks (`assistant.rs`)
 
 Read by plain rules before anything else, so they cost no model call and talk does not
