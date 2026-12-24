@@ -1,0 +1,28 @@
+# Build output
+/target/
+/app/target/
+*.pdb
+
+# This machine only: where build output goes
+**/.cargo/config.toml
+
+# Holds what was said and what was on screen. Never commit.
+logs/
+*.jsonl
+
+# Models and runtimes, downloaded by setup
+*.gguf
+*.onnx
+*.dll
+*.exe
+*.part
+
+# Real sentences used for private evaluation
+**/tests/data/private/
+**/tests/data/log_cases.json
+
+__pycache__/
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

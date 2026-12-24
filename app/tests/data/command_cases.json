@@ -1,0 +1,862 @@
+[
+[
+[
+"button New",
+"button Open",
+"button Save",
+"button Save As",
+"button Undo",
+"button Redo",
+"menu File",
+"menu Edit",
+"menu View",
+"menu Help",
+"textbox Search",
+"textbox Document body",
+"checkbox Word wrap",
+"button Close"
+],
+"click save",
+{
+"action": "click",
+"id": 3
+}
+],
+[
+[
+"button New",
+"button Open",
+"button Save",
+"button Save As",
+"button Undo",
+"button Redo",
+"menu File",
+"menu Edit",
+"menu View",
+"menu Help",
+"textbox Search",
+"textbox Document body",
+"checkbox Word wrap",
+"button Close"
+],
+"open the view menu",
+{
+"action": "click",
+"id": 9
+}
+],
+[
+[
+"button New",
+"button Open",
+"button Save",
+"button Save As",
+"button Undo",
+"button Redo",
+"menu File",
+"menu Edit",
+"menu View",
+"menu Help",
+"textbox Search",
+"textbox Document body",
+"checkbox Word wrap",
+"button Close"
+],
+"undo",
+{
+"action": "click",
+"id": 5
+}
+],
+[
+[
+"button Compose",
+"textbox Search mail",
+"link Inbox",
+"link Sent",
+"link Drafts",
+"link Trash",
+"button Reply",
+"button Forward",
+"button Delete",
+"button Archive",
+"textbox To",
+"textbox Subject",
+"textbox Message",
+"button Send",
+"button Settings"
+],
+"click compose",
+{
+"action": "click",
+"id": 1
+}
+],
+[
+[
+"button Compose",
+"textbox Search mail",
+"link Inbox",
+"link Sent",
+"link Drafts",
+"link Trash",
+"button Reply",
+"button Forward",
+"button Delete",
+"button Archive",
+"textbox To",
+"textbox Subject",
+"textbox Message",
+"button Send",
+"button Settings"
+],
+"go to my drafts",
+{
+"action": "click",
+"id": 5
+}
+],
+[
+[
+"button Back",
+"button Forward",
+"textbox Address",
+"listitem report.docx",
+"listitem budget.xlsx",
+"listitem photo.png",
+"listitem notes.txt",
+"button New folder",
+"button Rename",
+"button Delete",
+"button Copy",
+"button Paste"
+],
+"open notes dot txt",
+{
+"action": "click",
+"id": 7
+}
+],
+[
+[
+"button Back",
+"button Forward",
+"textbox Address",
+"listitem report.docx",
+"listitem budget.xlsx",
+"listitem photo.png",
+"listitem notes.txt",
+"button New folder",
+"button Rename",
+"button Delete",
+"button Copy",
+"button Paste"
+],
+"make a new folder",
+{
+"action": "click",
+"id": 8
+}
+],
+[
+[
+"tab General",
+"tab Display",
+"tab Sound",
+"tab Network",
+"tab Privacy",
+"slider Volume",
+"slider Brightness",
+"checkbox Dark mode",
+"checkbox Notifications",
+"combobox Language",
+"button Apply",
+"button Cancel",
+"button OK"
+],
+"switch to the network tab",
+{
+"action": "click",
+"id": 4
+}
+],
+[
+[
+"tab General",
+"tab Display",
+"tab Sound",
+"tab Network",
+"tab Privacy",
+"slider Volume",
+"slider Brightness",
+"checkbox Dark mode",
+"checkbox Notifications",
+"combobox Language",
+"button Apply",
+"button Cancel",
+"button OK"
+],
+"hit apply",
+{
+"action": "click",
+"id": 11
+}
+],
+[
+[
+"button New",
+"button Open",
+"button Save",
+"button Save As",
+"button Undo",
+"button Redo",
+"menu File",
+"menu Edit",
+"menu View",
+"menu Help",
+"textbox Search",
+"textbox Document body",
+"checkbox Word wrap",
+"button Close"
+],
+"I want to start a blank document",
+{
+"action": "click",
+"id": 1
+}
+],
+[
+[
+"button Compose",
+"textbox Search mail",
+"link Inbox",
+"link Sent",
+"link Drafts",
+"link Trash",
+"button Reply",
+"button Forward",
+"button Delete",
+"button Archive",
+"textbox To",
+"textbox Subject",
+"textbox Message",
+"button Send",
+"button Settings"
+],
+"write a new email",
+{
+"action": "click",
+"id": 1
+}
+],
+[
+[
+"button Compose",
+"textbox Search mail",
+"link Inbox",
+"link Sent",
+"link Drafts",
+"link Trash",
+"button Reply",
+"button Forward",
+"button Delete",
+"button Archive",
+"textbox To",
+"textbox Subject",
+"textbox Message",
+"button Send",
+"button Settings"
+],
+"get rid of this message",
+{
+"action": "click",
+"id": 9
+}
+],
+[
+[
+"button Compose",
+"textbox Search mail",
+"link Inbox",
+"link Sent",
+"link Drafts",
+"link Trash",
+"button Reply",
+"button Forward",
+"button Delete",
+"button Archive",
+"textbox To",
+"textbox Subject",
+"textbox Message",
+"button Send",
+"button Settings"
+],
+"answer this one",
+{
+"action": "click",
+"id": 7
+}
+],
+[
+[
+"button Back",
+"button Forward",
+"textbox Address",
+"listitem report.docx",
+"listitem budget.xlsx",
+"listitem photo.png",
+"listitem notes.txt",
+"button New folder",
+"button Rename",
+"button Delete",
+"button Copy",
+"button Paste"
+],
+"go to the previous folder",
+{
+"action": "click",
+"id": 1
+}
+],
+[
+[
+"button Back",
+"button Forward",
+"textbox Address",
+"listitem report.docx",
+"listitem budget.xlsx",
+"listitem photo.png",
+"listitem notes.txt",
+"button New folder",
+"button Rename",
+"button Delete",
+"button Copy",
+"button Paste"
+],
+"open the spreadsheet",
+{
+"action": "click",
+"id": 5
+}
+],
+[
+[
+"button Back",
+"button Forward",
+"textbox Address",
+"listitem report.docx",
+"listitem budget.xlsx",
+"listitem photo.png",
+"listitem notes.txt",
+"button New folder",
+"button Rename",
+"button Delete",
+"button Copy",
+"button Paste"
+],
+"open the picture",
+{
+"action": "click",
+"id": 6
+}
+],
+[
+[
+"tab General",
+"tab Display",
+"tab Sound",
+"tab Network",
+"tab Privacy",
+"slider Volume",
+"slider Brightness",
+"checkbox Dark mode",
+"checkbox Notifications",
+"combobox Language",
+"button Apply",
+"button Cancel",
+"button OK"
+],
+"turn on the dark theme",
+{
+"action": "click",
+"id": 8
+}
+],
+[
+[
+"tab General",
+"tab Display",
+"tab Sound",
+"tab Network",
+"tab Privacy",
+"slider Volume",
+"slider Brightness",
+"checkbox Dark mode",
+"checkbox Notifications",
+"combobox Language",
+"button Apply",
+"button Cancel",
+"button OK"
+],
+"I don't want these changes",
+{
+"action": "click",
+"id": 12
+}
+],
+[
+[
+"button New",
+"button Open",
+"button Save",
+"button Save As",
+"button Undo",
+"button Redo",
+"menu File",
+"menu Edit",
+"menu View",
+"menu Help",
+"textbox Search",
+"textbox Document body",
+"checkbox Word wrap",
+"button Close"
+],
+"search for invoice",
+{
+"action": "type",
+"id": 11,
+"text": "invoice"
+}
+],
+[
+[
+"button New",
+"button Open",
+"button Save",
+"button Save As",
+"button Undo",
+"button Redo",
+"menu File",
+"menu Edit",
+"menu View",
+"menu Help",
+"textbox Search",
+"textbox Document body",
+"checkbox Word wrap",
+"button Close"
+],
+"type hello world in the document",
+{
+"action": "type",
+"id": 12,
+"text": "hello world"
+}
+],
+[
+[
+"button Compose",
+"textbox Search mail",
+"link Inbox",
+"link Sent",
+"link Drafts",
+"link Trash",
+"button Reply",
+"button Forward",
+"button Delete",
+"button Archive",
+"textbox To",
+"textbox Subject",
+"textbox Message",
+"button Send",
+"button Settings"
+],
+"set the subject to weekly update",
+{
+"action": "type",
+"id": 12,
+"text": "weekly update"
+}
+],
+[
+[
+"button Compose",
+"textbox Search mail",
+"link Inbox",
+"link Sent",
+"link Drafts",
+"link Trash",
+"button Reply",
+"button Forward",
+"button Delete",
+"button Archive",
+"textbox To",
+"textbox Subject",
+"textbox Message",
+"button Send",
+"button Settings"
+],
+"put alex@example.com in the to field",
+{
+"action": "type",
+"id": 11,
+"text": "alex@example.com"
+}
+],
+[
+[
+"button Back",
+"button Forward",
+"textbox Address",
+"listitem report.docx",
+"listitem budget.xlsx",
+"listitem photo.png",
+"listitem notes.txt",
+"button New folder",
+"button Rename",
+"button Delete",
+"button Copy",
+"button Paste"
+],
+"type C:\\Temp in the address bar",
+{
+"action": "type",
+"id": 3,
+"text": "C:\\Temp"
+}
+],
+[
+[
+"button New",
+"button Open",
+"button Save",
+"button Save As",
+"button Undo",
+"button Redo",
+"menu File",
+"menu Edit",
+"menu View",
+"menu Help",
+"textbox Search",
+"textbox Document body",
+"checkbox Word wrap",
+"button Close"
+],
+"press enter",
+{
+"action": "press",
+"key": "enter"
+}
+],
+[
+[
+"button Compose",
+"textbox Search mail",
+"link Inbox",
+"link Sent",
+"link Drafts",
+"link Trash",
+"button Reply",
+"button Forward",
+"button Delete",
+"button Archive",
+"textbox To",
+"textbox Subject",
+"textbox Message",
+"button Send",
+"button Settings"
+],
+"hit escape",
+{
+"action": "press",
+"key": "escape"
+}
+],
+[
+[
+"button Back",
+"button Forward",
+"textbox Address",
+"listitem report.docx",
+"listitem budget.xlsx",
+"listitem photo.png",
+"listitem notes.txt",
+"button New folder",
+"button Rename",
+"button Delete",
+"button Copy",
+"button Paste"
+],
+"press the tab key",
+{
+"action": "press",
+"key": "tab"
+}
+],
+[
+[
+"button Compose",
+"textbox Search mail",
+"link Inbox",
+"link Sent",
+"link Drafts",
+"link Trash",
+"button Reply",
+"button Forward",
+"button Delete",
+"button Archive",
+"textbox To",
+"textbox Subject",
+"textbox Message",
+"button Send",
+"button Settings"
+],
+"scroll down",
+{
+"action": "scroll",
+"direction": "down"
+}
+],
+[
+[
+"button Back",
+"button Forward",
+"textbox Address",
+"listitem report.docx",
+"listitem budget.xlsx",
+"listitem photo.png",
+"listitem notes.txt",
+"button New folder",
+"button Rename",
+"button Delete",
+"button Copy",
+"button Paste"
+],
+"go up a bit on this page",
+{
+"action": "scroll",
+"direction": "up"
+}
+],
+[
+[
+"button New",
+"button Open",
+"button Save",
+"button Save As",
+"button Undo",
+"button Redo",
+"menu File",
+"menu Edit",
+"menu View",
+"menu Help",
+"textbox Search",
+"textbox Document body",
+"checkbox Word wrap",
+"button Close"
+],
+"click open, no wait, click save as",
+{
+"action": "click",
+"id": 4
+}
+],
+[
+[
+"button Compose",
+"textbox Search mail",
+"link Inbox",
+"link Sent",
+"link Drafts",
+"link Trash",
+"button Reply",
+"button Forward",
+"button Delete",
+"button Archive",
+"textbox To",
+"textbox Subject",
+"textbox Message",
+"button Send",
+"button Settings"
+],
+"delete it, actually no, archive it",
+{
+"action": "click",
+"id": 10
+}
+],
+[
+[
+"button Back",
+"button Forward",
+"textbox Address",
+"listitem report.docx",
+"listitem budget.xlsx",
+"listitem photo.png",
+"listitem notes.txt",
+"button New folder",
+"button Rename",
+"button Delete",
+"button Copy",
+"button Paste"
+],
+"rename, sorry, I meant copy",
+{
+"action": "click",
+"id": 11
+}
+],
+[
+[
+"tab General",
+"tab Display",
+"tab Sound",
+"tab Network",
+"tab Privacy",
+"slider Volume",
+"slider Brightness",
+"checkbox Dark mode",
+"checkbox Notifications",
+"combobox Language",
+"button Apply",
+"button Cancel",
+"button OK"
+],
+"go to sound, no, go to privacy",
+{
+"action": "click",
+"id": 5
+}
+],
+[
+[
+"button Compose",
+"textbox Search mail",
+"link Inbox",
+"link Sent",
+"link Drafts",
+"link Trash",
+"button Reply",
+"button Forward",
+"button Delete",
+"button Archive",
+"textbox To",
+"textbox Subject",
+"textbox Message",
+"button Send",
+"button Settings"
+],
+"open sent, I mean trash",
+{
+"action": "click",
+"id": 6
+}
+],
+[
+[
+"button New",
+"button Open",
+"button Save",
+"button Save As",
+"button Undo",
+"button Redo",
+"menu File",
+"menu Edit",
+"menu View",
+"menu Help",
+"textbox Search",
+"textbox Document body",
+"checkbox Word wrap",
+"button Close"
+],
+"click the print button",
+{
+"action": "none"
+}
+],
+[
+[
+"button Compose",
+"textbox Search mail",
+"link Inbox",
+"link Sent",
+"link Drafts",
+"link Trash",
+"button Reply",
+"button Forward",
+"button Delete",
+"button Archive",
+"textbox To",
+"textbox Subject",
+"textbox Message",
+"button Send",
+"button Settings"
+],
+"start a video call",
+{
+"action": "none"
+}
+],
+[
+[
+"button Back",
+"button Forward",
+"textbox Address",
+"listitem report.docx",
+"listitem budget.xlsx",
+"listitem photo.png",
+"listitem notes.txt",
+"button New folder",
+"button Rename",
+"button Delete",
+"button Copy",
+"button Paste"
+],
+"open the presentation slides",
+{
+"action": "none"
+}
+],
+[
+[
+"tab General",
+"tab Display",
+"tab Sound",
+"tab Network",
+"tab Privacy",
+"slider Volume",
+"slider Brightness",
+"checkbox Dark mode",
+"checkbox Notifications",
+"combobox Language",
+"button Apply",
+"button Cancel",
+"button OK"
+],
+"change my password",
+{
+"action": "none"
+}
+],
+[
+[
+"button New",
+"button Open",
+"button Save",
+"button Save As",
+"button Undo",
+"button Redo",
+"menu File",
+"menu Edit",
+"menu View",
+"menu Help",
+"textbox Search",
+"textbox Document body",
+"checkbox Word wrap",
+"button Close"
+],
+"um, so, let me think",
+{
+"action": "none"
+}
+]
+]
