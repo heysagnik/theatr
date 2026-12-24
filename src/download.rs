@@ -122,12 +122,14 @@ impl Item {
     pub fn installed(&self, models: &Path) -> bool {
         match &self.kind {
             Kind::File(_) => fs::metadata(self.target(models)).is_ok_and(|m| m.len() == self.size),
-            // an engine or runtime the user already has elsewhere counts too
+            // One pointed to by hand counts too, but not one in another models folder:
+            // it would be missing once this folder is the one in use.
             Kind::Engine { marker } => {
-                self.target(models).is_file() || config::llama_server().with_file_name(marker).is_file()
+                self.target(models).is_file()
+                    || config::own_engine().is_some_and(|exe| exe.with_file_name(marker).is_file())
             }
             Kind::Member { to, .. } if to.ends_with("onnxruntime.dll") => {
-                self.target(models).is_file() || config::onnxruntime().is_file()
+                self.target(models).is_file() || config::own_runtime().is_some_and(|dll| dll.is_file())
             }
             Kind::Member { .. } => self.target(models).is_file(),
         }

@@ -150,6 +150,17 @@ fn takes_one_member_from_an_archive() {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// The engine in the folder in use now does not count for another folder.
+#[test]
+fn each_folder_needs_its_own_engine() {
+    let empty = std::env::temp_dir().join(format!("theatr-empty-{}", std::process::id()));
+    if config::own_engine().is_none() && config::own_runtime().is_none() {
+        for item in catalogue().iter().flat_map(|g| &g.items) {
+            assert!(!item.installed(&empty), "{}", item.url);
+        }
+    }
+}
+
 /// Everything setup downloads, from the real servers, into the folder THEATR_FRESH (2.6 GB).
 #[test]
 #[ignore]
