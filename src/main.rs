@@ -4,6 +4,7 @@
 
 mod agent;
 mod app_win;
+mod asked;
 mod assistant;
 mod audio;
 mod choose;
@@ -34,7 +35,6 @@ mod personal;
 mod pill;
 mod planner;
 mod platform;
-mod route;
 mod settings;
 mod settle;
 mod shortcuts;

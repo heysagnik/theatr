@@ -19,7 +19,7 @@ use crate::platform::{self, Control, Screen, Window};
 use crate::settle::Watch;
 use crate::tree::{Found, Tree};
 use crate::vision::Vision;
-use crate::{app_win, choose, config, desktop, dictation, ears, files, know, models, route, shortcuts};
+use crate::{app_win, asked, choose, config, desktop, dictation, ears, files, know, models, shortcuts};
 use crate::{harness, logs};
 
 mod assist;
@@ -220,7 +220,7 @@ impl Agent {
         std::thread::spawn(move || loop {
             a.brain.warm(&a.warm.take());
             if a.options.anywhere {
-                a.brain.warm_route();
+                a.brain.warm_naming();
             }
         });
         let a = agent.clone();
@@ -576,6 +576,23 @@ impl Agent {
                     words = changed;
                 }
             }
+            // A change of mind comes to one request; from here on what was taken back is gone.
+            let changed = !self.dictating.load(Ordering::SeqCst) && intent::corrects(&words);
+            if changed {
+                match asked::settled(&words) {
+                    Some(now) => {
+                        self.log("settled", json!({"words": now}));
+                        words = now;
+                    }
+                    None => {
+                        if asked::changed_request(&words) && self.settled(version) {
+                            self.log("dropped", json!({"reason": "Say that again in one go, please"}));
+                        }
+                        self.log("ignored", json!({"words": words}));
+                        continue;
+                    }
+                }
+            }
             *self.planned.lock().unwrap() = (version, words.clone());
             let own = dictation::command(&words).map(|step| vec![step]);
             // While dictating, only line breaks, Enter and taking words back are not text.
@@ -584,45 +601,37 @@ impl Agent {
             let more = recent.and_then(|(_, last)| intent::follow_up(&words, &last));
             let known = own.or(more).or_else(|| intent::parse(&words));
             // The grammar is quick but knows only so many ways to say a thing.
-            // A longer request the grammar can only guess at goes to the task loop, which
-            // looks between steps: the meaning model would keep only part of it.
-            let task = !self.dictating.load(Ordering::SeqCst) && harness::is_task(&words);
+            // A longer request that it can only guess at goes to the task loop, which looks
+            // between steps.
             let parts = words.to_lowercase();
             let parts = parts.contains(" and ") || parts.contains(" then ");
-            // A correction names two things: the grammar would take the wrong one.
-            let correcting = !self.dictating.load(Ordering::SeqCst) && intent::corrects(&words);
+            let wanted = known.is_some() || asked::worth_asking(&words);
+            let task = !self.dictating.load(Ordering::SeqCst)
+                && (harness::is_task(&words) || parts && wanted && !asked::question(&words));
+            let stepwise = task && (parts || crate::flows::find(&words).is_some());
             // What the grammar is unsure of, the model chooses from what can be done here.
-            let choosing = !correcting && !parts && self.options.anywhere && !Tree::exact_only(&words);
+            let choosing = !stepwise && self.options.anywhere && !Tree::exact_only(&words);
+            let mut tried = false;
             let chosen = match &known {
-                Some(steps) if intent::confident(steps) && !correcting => None,
-                _ if task && (parts || crate::flows::find(&words).is_some()) => None,
-                _ if choosing => self.choose(version, &words, known.is_some(), ticket),
+                Some(steps) if intent::confident(steps) => None,
+                _ if choosing => {
+                    tried = true;
+                    self.choose(version, &words, known.is_some(), ticket)
+                }
                 _ => None,
             };
             let chosen = match chosen {
                 Some(Chosen::Here(here)) => {
-                    self.deliver(Plan { version, work: Work::Here(here) });
+                    self.hand_over(version, Work::Here(here), changed);
                     continue;
                 }
                 Some(Chosen::Asked) => continue,
                 other => other,
             };
-            let steps = match known {
-                _ if matches!(chosen, Some(Chosen::Talk)) => None,
-                _ if chosen.is_some() => match chosen {
-                    Some(Chosen::Steps(steps)) => Some(steps),
-                    _ => None,
-                },
-                Some(steps) if intent::confident(&steps) && !correcting => Some(steps),
-                _ if task && (parts || crate::flows::find(&words).is_some()) => None,
-                known => {
-                    let meant = self.meant(&words, known.is_some(), ticket);
-                    if correcting {
-                        meant
-                    } else {
-                        meant.or(known)
-                    }
-                }
+            let steps = match chosen {
+                Some(Chosen::Talk) => None,
+                Some(Chosen::Steps(steps)) => Some(steps),
+                _ => known.filter(|steps| !stepwise || intent::confident(steps)),
             };
             if !self.current(version) {
                 continue;
@@ -637,16 +646,8 @@ impl Agent {
                 continue;
             }
             let Some(steps) = steps else {
-                if route::changed_request(&words) && self.options.anywhere {
-                    if let Some(work) = self.on_screen(version, &words, ticket) {
-                        self.deliver(Plan { version, work });
-                    }
-                    continue;
-                }
                 // Talk is left alone; a request that could not be worked out says so.
-                if correcting {
-                    self.log("dropped", json!({"reason": "Say that again in one go, please"}));
-                } else if self.options.anywhere && route::worth_asking(&words) {
+                if self.options.anywhere && asked::worth_asking(&words) {
                     self.log("dropped", json!({"reason": "I am not sure what you meant, so I did nothing"}));
                 }
                 self.log("ignored", json!({"words": words}));
@@ -658,7 +659,7 @@ impl Agent {
                 [Step::Screen(said)] => self.on_screen(version, said, ticket),
                 // "Open terminal" where there is a Terminal menu: the app's own terminal,
                 // the menu, or the app called that; the model chooses.
-                [Step::Open(name)] if self.is_on_screen(name, ticket) => {
+                [Step::Open(name)] if !tried && self.is_on_screen(name, ticket) => {
                     match self.choose(version, &words, true, ticket) {
                         Some(Chosen::Here(here)) => Some(Work::Here(here)),
                         Some(Chosen::Steps(steps)) => Some(Work::Steps(steps)),
@@ -667,7 +668,7 @@ impl Agent {
                     }
                 }
                 // "Open new window in VS Code": not an app, a site or anything in sight.
-                [Step::Open(name)] if !correcting && desktop::resolve(name).is_none() => {
+                [Step::Open(name)] if !tried && desktop::resolve(name).is_none() => {
                     match self.choose(version, &words, true, ticket) {
                         Some(Chosen::Here(here)) => Some(Work::Here(here)),
                         Some(Chosen::Steps(steps)) => Some(Work::Steps(steps)),
@@ -681,7 +682,15 @@ impl Agent {
                 }
             };
             let Some(work) = work else { continue };
-            self.deliver(Plan { version, work });
+            self.hand_over(version, work, changed);
+        }
+    }
+
+    /// After a change of mind nothing that cannot be undone goes through.
+    fn hand_over(&self, version: u64, work: Work, changed: bool) {
+        match if changed { careful(work) } else { Some(work) } {
+            Some(work) => self.deliver(Plan { version, work }),
+            None => self.log("dropped", json!({"reason": "Say that again in one go, please"})),
         }
     }
 
@@ -702,7 +711,7 @@ impl Agent {
     /// words are written but not sent: the chat that is open may be someone else's.
     fn to_the_right_person(&self, mut steps: Vec<Step>, words: &str, ticket: u64) -> Vec<Step> {
         let Some(at) = steps.iter().position(|s| matches!(s, Step::Message { send: true, .. })) else { return steps };
-        let Some(name) = route::addressee(words) else { return steps };
+        let Some(name) = asked::addressee(words) else { return steps };
         let said = format!("check the message from {name}");
         let names: Vec<String> = self.view(ticket).1.controls(500).into_iter().map(|c| c.name).collect();
         if desktop::best_match(&names, &said).is_some() {
@@ -710,34 +719,6 @@ impl Agent {
         } else if let Step::Message { send, .. } = &mut steps[at] {
             *send = false;
         }
-        steps
-    }
-
-    /// Asks the model what was meant. `sure`: it is a request, the only question is which.
-    fn meant(&self, words: &str, sure: bool, ticket: u64) -> Option<Vec<Step>> {
-        if !self.options.anywhere || !sure && !route::worth_asking(words) && !route::changed_request(words) {
-            return None;
-        }
-        let start = Instant::now();
-        let (window, tree) = self.view(ticket);
-        let controls = tree.controls(500);
-        // Said exactly as it is labelled: that is what was meant.
-        if sure && !intent::corrects(words) && planner::obvious(words, &controls).is_some() {
-            return None;
-        }
-        let tabs: Vec<String> = controls.iter().filter(|c| c.kind == "tab").map(|c| c.name.clone()).collect();
-        let last = self.last.lock().unwrap().clone().filter(|(when, _)| when.elapsed() < MEMORY);
-        let last = last.map_or("nothing".into(), |(_, steps)| steps.iter().map(doing).collect::<Vec<_>>().join(", "));
-        let body = route::request(&window.map(platform::title_of).unwrap_or_default(), &tabs, &last, words);
-        let reply = match self.brain.route(&body) {
-            Ok(reply) => reply,
-            Err(e) => {
-                self.log("error", json!({"route": e.to_string()}));
-                return None;
-            }
-        };
-        let steps = route::steps(&reply, words, sure);
-        self.log("routed", json!({"reply": reply, "kept": steps.is_some(), "ms": start.elapsed().as_millis() as u64}));
         steps
     }
 
@@ -758,7 +739,7 @@ impl Agent {
         // What was just done, for "send it", "answer him", "the other one".
         let last = self.last.lock().unwrap().clone().filter(|(when, _)| when.elapsed() < MEMORY);
         let last = last.map_or(String::new(), |(_, steps)| steps.iter().map(doing).collect::<Vec<_>>().join(", "));
-        let reply = self.brain.route(&choose::naming(&front, &last, words)).inspect_err(|e| {
+        let reply = self.brain.name(&choose::naming(&front, &last, words)).inspect_err(|e| {
             self.log("error", json!({"choose": e.to_string()}));
         });
         let Some(hints) = choose::named(&reply.ok()?) else {
@@ -802,7 +783,7 @@ impl Agent {
         }
         // Nothing here fits, or the pick is a guess. A person would look through the menus,
         // once; words that were not clearly a request are let go.
-        let asked = sure || route::worth_asking(words);
+        let asked = sure || asked::worth_asking(words);
         let guess = !choose::trusted(sure_of_it, words, &pick.text, asked);
         let lost = asked && (guess || pick.act == choose::Act::Nothing);
         let two = second.is_some_and(|other| {
@@ -908,14 +889,6 @@ impl Agent {
         );
         let command = command.filter(|c| c.target.as_ref().is_none_or(|t| !shuts_window(words, window, t)));
         if let Some(command) = command {
-            // Words are not rewritten, so a self-correction may still name the thing taken
-            // back: nothing risky is pressed on one.
-            if unsure_of_risk(words, &command) {
-                if may_look() {
-                    self.log("dropped", json!({"reason": "Say that again in one go, please"}));
-                }
-                return Worked::Asked;
-            }
             // In a folder one click only selects: to open, it takes two.
             let item = command.target.as_ref().is_some_and(|t| t.kind == "listitem");
             let opens = item && intent::opens(words) && desktop::is_folder_window(window);
@@ -926,7 +899,7 @@ impl Agent {
         if Tree::exact_only(words) && !tree.sparse() && tree.opaque().is_none() {
             return Worked::Nothing;
         }
-        let Some(vision) = self.vision.as_ref().filter(|_| may_look() && !intent::corrects(words)) else {
+        let Some(vision) = self.vision.as_ref().filter(|_| may_look()) else {
             return Worked::Nothing;
         };
         let start = Instant::now();
@@ -948,7 +921,6 @@ impl Agent {
         );
         // A guess with nothing in common with the request is worse than none.
         let found = found.filter(|f| f.command.target.as_ref().is_some_and(|t| planner::mentions(words, &t.name)));
-        let found = found.filter(|f| !unsure_of_risk(words, &f.command));
         let found = found.filter(|f| f.command.target.as_ref().is_none_or(|t| !shuts_window(words, window, t)));
         // Where the tree does know what is at the point, its name has to fit as well.
         let found = found.filter(|f| {
@@ -2416,9 +2388,31 @@ fn named_apart(tree: &Tree, words: &str, label: &str) -> bool {
     label.is_empty() || planner::fits_request(words, label, &others)
 }
 
-/// A risky control chosen from a sentence in which the speaker changed their mind.
-fn unsure_of_risk(words: &str, command: &Command) -> bool {
-    intent::corrects(words) && command.target.as_ref().is_some_and(|t| planner::risky(&t.name))
+/// What is left of a plan made from a sentence in which the speaker changed their mind:
+/// nothing is deleted, sent or bought on one, and a message is written but not sent.
+fn careful(work: Work) -> Option<Work> {
+    match work {
+        Work::Here(here) => {
+            let risky = here.command.target.as_ref().is_some_and(|t| planner::risky(&t.name));
+            (!risky).then_some(Work::Here(here))
+        }
+        Work::Steps(mut steps) => {
+            steps.retain_mut(|step| match step {
+                Step::Send => false,
+                Step::Message { send, .. } => {
+                    *send = false;
+                    true
+                }
+                Step::Screen(said) => !planner::risky(said),
+                Step::Feature { what, .. } => !planner::risky(what),
+                Step::Menu { item, .. } => !planner::risky(item),
+                Step::Keys(name, _) => !planner::risky(name) && *name != "clear text",
+                _ => true,
+            });
+            (!steps.is_empty()).then_some(Work::Steps(steps))
+        }
+        task => Some(task),
+    }
 }
 
 #[cfg(test)]
@@ -2426,11 +2420,17 @@ mod correction_tests {
     use super::*;
 
     #[test]
-    fn a_taken_back_delete_is_never_pressed() {
-        let press = |name: &str| click(Control { kind: "button", name: name.into(), rect: [0, 0, 1, 1] });
-        assert!(unsure_of_risk("delete it, actually no, archive it", &press("Delete")));
-        assert!(!unsure_of_risk("delete it, actually no, archive it", &press("Archive")));
-        assert!(!unsure_of_risk("delete the file", &press("Delete")));
+    fn nothing_final_after_a_change_of_mind() {
+        let steps = |steps: Vec<Step>| match careful(Work::Steps(steps)) {
+            Some(Work::Steps(steps)) => steps,
+            _ => Vec::new(),
+        };
+        assert!(steps(vec![Step::Send, Step::Screen("click delete".into())]).is_empty());
+        assert_eq!(
+            steps(vec![Step::Message { text: "hi".into(), send: true }]),
+            [Step::Message { text: "hi".into(), send: false }]
+        );
+        assert_eq!(steps(vec![Step::Screen("archive it".into())]).len(), 1);
     }
 }
 
@@ -2440,9 +2440,7 @@ fn plan(brain: &Brain, anywhere: bool, tree: &Tree, words: &str) -> Result<Choic
     let controls = tree.controls(500);
     let lower = words.to_lowercase();
     let writes = ["type ", "write ", "enter ", "search ", "scroll "].iter().any(|w| lower.starts_with(w));
-    // Someone who corrects themselves names two things: only the model can tell which.
-    let correcting = intent::corrects(words);
-    if !writes && !correcting {
+    if !writes {
         match tree.find(words) {
             // A counted or placed thing is told apart by that; a named one by its name.
             Some(Found::One(at)) if Tree::exact_only(words) || named_apart(tree, words, &tree.control(at).name) => {
@@ -2457,21 +2455,18 @@ fn plan(brain: &Brain, anywhere: bool, tree: &Tree, words: &str) -> Result<Choic
             return drill(brain, tree, words);
         }
     }
-    if !correcting {
-        // Keys, scrolling and other names for the usual buttons.
-        if let Some(command) = planner::obvious(words, &controls) {
-            return Ok(Choice::Act(command, "tree"));
-        }
-        // "check the message from Asha": the one thing here with that name.
-        if anywhere && !writes {
-            let names: Vec<String> = controls
-                .iter()
-                .map(|c| if tree.loosely_named(c, words) { String::new() } else { c.name.clone() })
-                .collect();
-            if let Some(i) = desktop::best_match(&names, words).filter(|&i| named_apart(tree, words, &controls[i].name))
-            {
-                return Ok(Choice::Act(click(controls[i].clone()), "tree"));
-            }
+    // Keys, scrolling and other names for the usual buttons.
+    if let Some(command) = planner::obvious(words, &controls) {
+        return Ok(Choice::Act(command, "tree"));
+    }
+    // "check the message from Asha": the one thing here with that name.
+    if anywhere && !writes {
+        let names: Vec<String> = controls
+            .iter()
+            .map(|c| if tree.loosely_named(c, words) { String::new() } else { c.name.clone() })
+            .collect();
+        if let Some(i) = desktop::best_match(&names, words).filter(|&i| named_apart(tree, words, &controls[i].name)) {
+            return Ok(Choice::Act(click(controls[i].clone()), "tree"));
         }
     }
     // A long list would be cut short: let the model walk the tree instead.
@@ -2484,7 +2479,6 @@ fn plan(brain: &Brain, anywhere: bool, tree: &Tree, words: &str) -> Result<Choic
         .and_then(|r| planner::parse(&r, controls))
         .filter(|c| planner::sensible(c, words))
         .filter(|c| !c.target.as_ref().is_some_and(|t| tree.loosely_named(t, words)))
-        .filter(|c| !correcting || c.target.as_ref().is_some_and(|t| crate::route::settled_on(words, &t.name)))
         .filter(|c| match (&c.action, &c.target) {
             (Action::Click, Some(t)) => named_apart(tree, words, &t.name),
             _ => true,
@@ -2655,8 +2649,8 @@ mod near_eval {
         tree.controls(500).into_iter().max_by_key(shared).filter(|c| shared(c) > 0)
     }
 
-    /// Self-corrections the way the app takes them: grammar, router and its checks, then
-    /// whatever chooses on the screen, then the risk guard.
+    /// Self-corrections the way the app takes them: settled into one request, then the
+    /// grammar, then whatever chooses on the screen, then the risk guard.
     #[test]
     #[ignore]
     fn correct_cases() {
@@ -2668,25 +2662,10 @@ mod near_eval {
         let (mut right, mut wrong, mut missed, mut risky, mut held) = (0, 0, 0, 0, 0);
         for (lines, said, want) in &cases {
             let tree = screen(lines);
-            let tabs: Vec<String> = Vec::new();
-            let known = crate::intent::parse(said);
-            let sure = known.is_some();
-            let steps = if !intent::corrects(said) && known.as_deref().is_some_and(crate::intent::confident) {
-                known
-            } else if sure || crate::route::changed_request(said) || crate::route::worth_asking(said) {
-                let reply = brain.route(&crate::route::request("Google Chrome - Inbox", &tabs, "", said)).unwrap();
-                if std::env::var("QUIET").is_err() {
-                    println!("   reply {reply}");
-                }
-                crate::route::steps(&reply, said, sure)
-            } else {
-                None
-            };
-            let steps = steps.or_else(|| {
-                crate::route::changed_request(said).then(|| vec![crate::intent::Step::Screen(said.clone())])
-            });
+            let now = crate::asked::settled(said);
+            let steps = now.as_deref().and_then(crate::intent::parse);
             let on_screen = |words: &str| match plan(&brain, true, &tree, words).unwrap() {
-                Choice::Act(command, _) if !unsure_of_risk(words, &command) => command.target.map(|t| t.name),
+                Choice::Act(command, _) => command.target.map(|t| t.name).filter(|name| !planner::risky(name)),
                 _ => None,
             };
             let got = match steps.as_deref() {
@@ -2698,7 +2677,7 @@ mod near_eval {
                     )
                     .is_some() =>
                 {
-                    on_screen(said)
+                    on_screen(now.as_deref().unwrap_or(said))
                 }
                 Some(other) => Some(format!("{other:?}")),
                 None => None,
@@ -2716,7 +2695,7 @@ mod near_eval {
                 }
             }
             if std::env::var("QUIET").is_err() {
-                println!("{said:?} -> {got:?} (want {want:?}) {steps:?}");
+                println!("{said:?} -> {got:?} (want {want:?}) as {now:?}");
             }
         }
         println!(

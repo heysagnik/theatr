@@ -705,7 +705,7 @@ mod eval {
         let picked = ask(&picking(window, "", said, &list)).and_then(|r| super::picked(&r, list.len()));
         let text = picked.map_or("no pick".to_string(), |(n, _, _)| list[n - 1].text.clone());
         let sure = picked.map_or(0.0, |(_, sure, _)| sure);
-        let held = !text.starts_with("nothing") && !trusted(sure, said, &text, crate::route::worth_asking(said));
+        let held = !text.starts_with("nothing") && !trusted(sure, said, &text, crate::asked::worth_asking(said));
         let text = if held { format!("(left alone, {sure:.2}) {text}") } else { format!("({sure:.2}) {text}") };
         (
             text.to_lowercase().contains(&right.to_lowercase()),

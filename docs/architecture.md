@@ -10,20 +10,19 @@ is asked only for what code cannot settle. The pointer then does it as a person 
 ```mermaid
 flowchart TD
     mic(["You speak (Alt+Space)"]) --> ears["<b>Ears</b><br/>sound to words"]
-    ears --> grammar{"<b>Grammar</b><br/>exact command?"}
+    ears --> asked["<b>Settle</b><br/>'red, no, blue' becomes blue"]
+    asked --> grammar{"<b>Grammar</b><br/>exact command?"}
     grammar -->|"unsure"| choose["<b>Choose</b><br/>pick from what can be done now"]
-    grammar -->|"yes, or a longer task"| plan
-    grammar -->|"correction, or two in one"| route["<b>Route</b><br/>steps, checked against the words"]
+    grammar -->|"yes, or several steps"| plan
     choose <-->|"nothing fits: look, try again"| learn["<b>Learn</b><br/>read the app's menus, once"]
     choose --> plan
-    route --> plan
     plan(["<b>Plan</b><br/>steps, one control, or a task"])
 
     classDef model fill:#6d4aff,stroke:#4c2fd6,color:#ffffff
     classDef code fill:#1f6feb,stroke:#1554b8,color:#ffffff
     classDef plan fill:#1a7f4b,stroke:#12603a,color:#ffffff
-    class ears,choose,route model
-    class grammar,learn code
+    class ears,choose model
+    class asked,grammar,learn code
     class mic,plan plan
 ```
 
@@ -56,11 +55,12 @@ flowchart TD
 | Stage | What it does | Where |
 | --- | --- | --- |
 | Ears | Silero VAD cuts the sound into utterances, Cohere Transcribe makes words, early guesses first | `ears.rs`, `models.rs` |
+| Settle | a change of mind becomes the one request it comes to; tells requests from talk | `asked.rs` |
 | Grammar | exact, common commands at once, with no model | `intent.rs`, `know.rs` |
-| Choose | the model picks a number from what can be done now | `choose.rs` |
-| Route | the model writes steps, each checked against the words | `route.rs` |
+| Choose | the model picks a number from what can be done now; a guess is not acted on | `choose.rs` |
 | Learn | reads menus and site links, and remembers them | `shortcuts.rs` |
 | Steps | Windows actions | `agent.rs`, `desktop.rs` |
+| Read | sums up a page, answers from it, lists what is unread, from the window's own text | `digest.rs` |
 | Task | several steps in one window | `harness.rs`, `agent/task.rs` |
 | Tree, Find | ordinals, "in the sidebar", "next to X", likeness of names | `tree.rs`, `planner.rs` |
 | Vision | what the tree does not have, in the opaque pane only if there is one | `vision.rs` |
@@ -76,7 +76,7 @@ Each has one job and works on the newest item only, so nothing queues behind a s
 | --- | --- |
 | observe | reads the window as a tree when sound that may be speech starts, and learns from it |
 | warm | gives the model the control list early, so the answer comes sooner |
-| infer | words to plan: grammar, choose, route, find |
+| infer | words to plan: settle, grammar, choose, find |
 | execute | carries out the plan; the only one that touches the screen |
 | ring | timers |
 
@@ -86,7 +86,7 @@ nothing off. Pointer in the top left corner or Ctrl+Alt+Q stops everything.
 
 ## The model
 Two `llama-server` processes on this computer: speech on the CPU, LFM3-VL-2B (4-bit) for
-everything else. Slots keep prompts cached apart: 0 finding a control, 1 naming and routing,
+everything else. Slots keep prompts cached apart: 0 finding a control, 1 naming,
 2 choosing, tasks, writing and pictures, 3 warming.
 
 It chooses and does not write plans, because that is what a model this small does well:
@@ -195,11 +195,12 @@ To teach another, add one entry to `FLOWS` and a case in `harness/sim.rs`.
 ## Listening
 
 No wake word. The shortcut shows the pill and opens the microphone; again, it hides the
-pill, closes the microphone and stops what is running. Commands are not rewritten:
-self-corrections are left to the model. Only dictation is tidied (`dictation.rs`).
+pill, closes the microphone and stops what is running. Only dictation is tidied
+(`dictation.rs`).
 
-A change of mind gets its own router prompt; after one, nothing final is pressed or sent, and a
-pick has to be what was said last. A chosen label must carry what sets it apart (action word,
+A change of mind is settled by code (`asked.rs`): what was taken back is gone before anything
+is chosen, and after one nothing is deleted, sent or bought. Words that are not clearly a
+request need a surer pick than a request does, or nothing is done. A chosen label must carry what sets it apart (action word,
 number, words that differ from its neighbours: `planner::fits_request`).
 
 ## What leaves this computer

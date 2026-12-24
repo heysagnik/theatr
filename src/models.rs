@@ -157,7 +157,7 @@ impl Speech {
 pub struct Brain {
     server: Server,
     used: Mutex<Instant>, // held for the length of a request: one at a time
-    routed: Mutex<Option<Instant>>,
+    named: Mutex<Option<Instant>>,
 }
 
 const POINT: &str = r#"root ::= "No" | "Yes. {\"point_2d\":[" n "," n "]}"
@@ -230,7 +230,7 @@ impl Brain {
                 "4",
             ],
         )?;
-        Ok(Arc::new(Brain { server, used: Mutex::new(Instant::now()), routed: Mutex::new(None) }))
+        Ok(Arc::new(Brain { server, used: Mutex::new(Instant::now()), named: Mutex::new(None) }))
     }
 
     /// Free writing, such as an essay or a summary.
@@ -314,19 +314,19 @@ impl Brain {
         self.send_to("/v1/chat/completions", body)
     }
 
-    /// What was meant by words the grammar does not know; `body` is from `route::request`.
-    pub fn route(&self, body: &Value) -> Result<String> {
+    /// What the thing that is wanted is called; `body` is from `choose::naming`.
+    pub fn name(&self, body: &Value) -> Result<String> {
         let reply = self.send(body)?;
-        *self.routed.lock().unwrap() = Some(Instant::now());
+        *self.named.lock().unwrap() = Some(Instant::now());
         Ok(reply["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string())
     }
 
     /// Reads the fixed part of that prompt ahead, unless it was used just now.
-    pub fn warm_route(&self) {
-        if self.routed.lock().unwrap().is_none_or(|when| when.elapsed() > Duration::from_secs(30)) {
-            let mut body = crate::route::request("", &[], "", "");
+    pub fn warm_naming(&self) {
+        if self.named.lock().unwrap().is_none_or(|when| when.elapsed() > Duration::from_secs(30)) {
+            let mut body = crate::choose::naming("", "", "");
             body["max_tokens"] = json!(1);
-            let _ = self.route(&body);
+            let _ = self.name(&body);
         }
     }
 

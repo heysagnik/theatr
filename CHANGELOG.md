@@ -26,6 +26,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com), and versions 
   site's own pages. "Learn this app" looks through all its menus.
 - Any command of VS Code, Windows Terminal or Office by name, through the app's own command box.
 - Sums said to the Calculator are typed into it.
+- "Summarize this page", "what is the latest news", "find out who won the match": the page's own
+  text is read and the answer shown. "Which messages are unread in WhatsApp" lists them.
+- "Open my unread mails" searches Gmail for them.
+- A pick the model is not sure of is no longer acted on.
+- A change of mind ("the red folder, no, the blue one") is settled without the model; the step
+  in which the model wrote out steps of its own is gone.
 - A switch that already shows what you asked for is left alone, as is a video already playing or paused.
 
 ### Changed
