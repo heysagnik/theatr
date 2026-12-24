@@ -34,7 +34,7 @@ Purple asks a model, blue is code alone, green is where you or the result comes 
 flowchart TD
     tree["<b>Tree</b><br/>read the window"] --> find{"<b>Find</b><br/>can code tell?"}
     find -->|"yes"| gate
-    find -->|"no"| ask["<b>Model</b><br/>picks from the list"]
+    find -->|"no"| ask["<b>Choose</b><br/>pick from the likeliest ten"]
     ask --> gate{"<b>Gate</b><br/>allowed? risky?"}
     ask -->|"not in the tree"| look["<b>Vision</b><br/>text, then the picture"]
     look --> gate
@@ -86,7 +86,7 @@ nothing off. Pointer in the top left corner or Ctrl+Alt+Q stops everything.
 
 ## The model
 Two `llama-server` processes on this computer: speech on the CPU, LFM3-VL-2B (4-bit) for
-everything else. Slots keep prompts cached apart: 0 finding a control, 1 naming,
+everything else. Slots keep prompts cached apart: 0 reading pictures' text, 1 naming,
 2 choosing, tasks, writing and pictures, 3 warming.
 
 It chooses and does not write plans, because that is what a model this small does well:
@@ -200,7 +200,12 @@ pill, closes the microphone and stops what is running. Only dictation is tidied
 
 A change of mind is settled by code (`asked.rs`): what was taken back is gone before anything
 is chosen, and after one nothing is deleted, sent or bought. Words that are not clearly a
-request need a surer pick than a request does, or nothing is done. A chosen label must carry what sets it apart (action word,
+request need a surer pick than a request does, or nothing is done. Finding a control on screen and choosing what to do are one step, `choose.rs`: name it, list
+the ten likeliest, pick one. A label need not repeat what was said when the model is sure, but
+it must share a word with it or with the model's own name for it. `tests/draw_cases.py` draws
+requests of other people on real screens to test this, different ones every time.
+
+Otherwise a chosen label must carry what sets it apart (action word,
 number, words that differ from its neighbours: `planner::fits_request`).
 
 ## What leaves this computer

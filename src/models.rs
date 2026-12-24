@@ -330,36 +330,15 @@ impl Brain {
         }
     }
 
-    /// Called while the person is still speaking: reads the control list into the
-    /// prompt cache, wakes a sleeping model and brings an idle GPU up to speed.
-    /// An idle GPU otherwise takes about 250 ms longer on the next request.
-    pub fn warm(&self, listing: &str) {
-        let _ = self.read_ahead(listing);
-        // With the list already read there is nothing left to compute, and the GPU
-        // would still be idle when the words arrive.
+    /// Called while the person is still speaking: wakes a sleeping model and brings an
+    /// idle GPU up to speed, which otherwise takes about 250 ms longer.
+    pub fn warm(&self) {
         let _ = self.send_to(
             "/completion",
             &json!({
                 "prompt": "ok ".repeat(64), "n_predict": 0, "cache_prompt": false, "id_slot": HEAT,
             }),
         );
-    }
-
-    /// Reads exactly what the command's prompt will start with. This model cannot
-    /// step back in its cache, so a warm-up that ends any other way is read again.
-    fn read_ahead(&self, listing: &str) -> Result<()> {
-        let body = request(listing, "\u{1}", 1);
-        let applied = self.server.post("/apply-template", "application/json", body.to_string().as_bytes())?;
-        let Some((head, _)) = applied["prompt"].as_str().and_then(|p| p.rsplit_once('\u{1}')) else {
-            return Err("no prompt from the template".into());
-        };
-        self.send_to(
-            "/completion",
-            &json!({
-                "prompt": head.trim_end_matches(' '), "n_predict": 0, "cache_prompt": true, "id_slot": 0,
-            }),
-        )?;
-        Ok(())
     }
 
     /// On a thread that is watching, the reply is streamed and dropped as soon as it
@@ -399,71 +378,4 @@ fn request(listing: &str, words: &str, max_tokens: u32) -> Value {
         "temperature": 0, "max_tokens": max_tokens, "cache_prompt": true, "id_slot": 0,
         "chat_template_kwargs": {"enable_thinking": false},
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::planner::{self, Action};
-    use crate::platform::Control;
-
-    /// The benchmark's commands as the app handles them: corrections, exact labels, then the
-    /// model and the check on its answer. Needs a model server on port 8099.
-    #[test]
-    #[ignore]
-    fn command_cases() {
-        let cases: Vec<(Vec<String>, String, Value)> =
-            serde_json::from_str(include_str!("../tests/data/command_cases.json")).unwrap();
-        let ask = |mut body: Value| -> Value {
-            body["response_format"] = json!({"type": "json_schema",
-                "json_schema": {"name": "cmd", "schema": serde_json::from_str::<Value>(SCHEMA).unwrap()}});
-            let mut reply = ureq::post("http://127.0.0.1:8099/v1/chat/completions")
-                .header("Content-Type", "application/json")
-                .send(body.to_string().as_bytes())
-                .unwrap();
-            serde_json::from_str(&reply.body_mut().read_to_string().unwrap()).unwrap()
-        };
-        let _ = ask(request("1. button Save", "", 1));
-        let (mut right, mut times) = (0, Vec::new());
-        for (listed, said, want) in &cases {
-            let controls: Vec<Control> = listed
-                .iter()
-                .enumerate()
-                .map(|(i, line)| {
-                    let (kind, name) = line.split_once(' ').unwrap();
-                    let kind =
-                        ["button", "textbox", "link", "menu", "tab", "listitem", "slider", "checkbox", "combobox"]
-                            .into_iter()
-                            .find(|k| *k == kind)
-                            .unwrap();
-                    Control { kind, name: name.into(), rect: [0, i as i32, 1, i as i32 + 1] }
-                })
-                .collect();
-            let start = std::time::Instant::now();
-            let words = said.as_str();
-            let command = planner::obvious(words, &controls).or_else(|| {
-                let reply = ask(request(&planner::listing(&controls), words, 80));
-                let reply = serde_json::from_str(reply["choices"][0]["message"]["content"].as_str().unwrap()).ok()?;
-                planner::parse(&reply, &controls).filter(|c| planner::sensible(c, words))
-            });
-            times.push(start.elapsed().as_millis());
-            let id = command.as_ref().and_then(|c| c.target.as_ref()).map(|t| t.rect[1] as u64 + 1);
-            let got = match command.as_ref().map(|c| &c.action) {
-                None => json!({"action": "none"}),
-                Some(Action::Click) => json!({"action": "click", "id": id}),
-                Some(Action::Type(text)) => json!({"action": "type", "id": id, "text": text}),
-                Some(Action::Press(key)) => json!({"action": "press", "key": key}),
-                Some(Action::Scroll { up }) => {
-                    json!({"action": "scroll", "direction": if *up { "up" } else { "down" }})
-                }
-            };
-            let ok = got.to_string().to_lowercase() == want.to_string().to_lowercase();
-            right += usize::from(ok);
-            if !ok {
-                println!("FAIL {said:?} => {got}");
-            }
-        }
-        times.sort();
-        println!("{right}/{} p50 {} ms p95 {} ms", cases.len(), times[times.len() / 2], times[times.len() * 95 / 100]);
-    }
 }

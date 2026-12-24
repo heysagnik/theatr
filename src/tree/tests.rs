@@ -202,7 +202,7 @@ fn closing_a_pop_up_never_agrees_or_closes_a_tab() {
 }
 
 #[test]
-fn a_picture_pane_is_seen_as_one_and_names_are_data() {
+fn a_picture_pane_is_seen_as_one() {
     let tree = window(vec![
         leaf(Kind::Button, "Save", 20, 20),
         leaf(Kind::Button, "Load", 200, 20),
@@ -211,8 +211,6 @@ fn a_picture_pane_is_seen_as_one_and_names_are_data() {
     ]);
     assert_eq!(tree.opaque(), Some([0, 100, 1600, 1000]));
     assert!(!tree.sparse());
-    let (text, press, open) = tree.outline(0, 30);
-    assert_eq!((press.len(), open.len()), (3, 0), "{text}");
 }
 
 /// Natural phrasings written before the queries were run on them. Score, do not tune.

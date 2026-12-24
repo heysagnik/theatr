@@ -126,6 +126,13 @@ fn generic() -> Vec<Choice> {
     ]
 }
 
+/// Does a label share a word with what was said, or with the model's names for it? One that
+/// does not was only there to fill the list.
+pub fn related(label: &str, said: &str) -> bool {
+    let have: Vec<String> = words(label).iter().map(|w| stem(w)).collect();
+    words(said).iter().filter(|w| !LOOSE.contains(&w.as_str())).any(|w| have.contains(&stem(w)))
+}
+
 /// Is a pick good enough to act on? Either the model is sure, or everything that was said
 /// is in it ("open terminal", "new terminal"). `asked`: the words are clearly a request;
 /// others, half a sentence or talk, need more. Doing nothing is better than the wrong thing.
@@ -223,15 +230,8 @@ pub fn sum(said: &str) -> Option<String> {
     (ops > 0 && number_last).then(|| out + "=")
 }
 
-pub fn options(
-    program: &str,
-    controls: &[Control],
-    features: &[&'static str],
-    learned: &[crate::shortcuts::Learned],
-    apps: &[String],
-    said: &str,
-    hints: &str,
-) -> Vec<Choice> {
+/// The controls on screen as choices. A risky one, or closing, is there only if asked for.
+fn pressable(controls: &[Control], said: &str) -> Vec<Choice> {
     let risky_asked = planner::risky(said);
     let mut all: Vec<Choice> = Vec::new();
     let mut seen: Vec<&str> = Vec::new();
@@ -252,6 +252,19 @@ pub fn options(
         };
         all.push(Choice { act: Act::Press(c.clone()), text });
     }
+    all
+}
+
+pub fn options(
+    program: &str,
+    controls: &[Control],
+    features: &[&'static str],
+    learned: &[crate::shortcuts::Learned],
+    apps: &[String],
+    said: &str,
+    hints: &str,
+) -> Vec<Choice> {
+    let mut all = pressable(controls, said);
     all.extend(features.iter().map(|f| Choice { act: Act::Feature(f), text: format!("{f} (a feature of this app)") }));
     // What the menus taught, unless it is on screen already or known by name.
     let lower = |s: &str| s.to_lowercase();
@@ -273,21 +286,47 @@ pub fn options(
     all.extend(apps.iter().map(|a| Choice { act: Act::Open(a.clone()), text: format!("open the app or site {a}") }));
     all.extend(generic());
 
+    ranked(all, said, hints)
+}
+
+/// The likeliest first, at most `SHOWN`, and then "nothing".
+fn ranked(all: Vec<Choice>, said: &str, hints: &str) -> Vec<Choice> {
     let wanted: Vec<String> = words(&format!("{said} {hints}"))
         .into_iter()
         .filter(|w| !LOOSE.contains(&w.as_str()))
         .map(|w| stem(&w))
         .collect();
-    let score = |c: &Choice| {
-        let have: Vec<String> = words(&c.text).iter().map(|w| stem(w)).collect();
-        wanted.iter().filter(|w| have.contains(w)).count()
+    let have: Vec<Vec<String>> = all.iter().map(|c| words(&c.text).iter().map(|w| stem(w)).collect()).collect();
+    // A word that few choices have says more than one that many have ("section", "link").
+    let mut worth: Vec<(&String, f32)> = Vec::new();
+    for w in &wanted {
+        let shared = have.iter().filter(|h| h.contains(w)).count();
+        if shared > 0 && !worth.iter().any(|(seen, _)| *seen == w) {
+            worth.push((w, 1.0 / shared as f32));
+        }
+    }
+    let spoken: Vec<String> = words(said).iter().map(|w| stem(w)).collect();
+    let score = |i: usize| {
+        // A label that was said in full ("the links section": "Links") comes first.
+        let full = matches!(&all[i].act, Act::Press(c) if {
+            let label = words(&c.name);
+            label.iter().any(|w| !LOOSE.contains(&w.as_str())) && label.iter().all(|w| spoken.contains(&stem(w)))
+        });
+        f32::from(u8::from(full)) + worth.iter().filter(|(w, _)| have[i].contains(w)).map(|(_, n)| n).sum::<f32>()
     };
-    let mut ranked: Vec<(usize, usize)> = all.iter().enumerate().map(|(i, c)| (score(c), i)).collect();
+    let mut ranked: Vec<(f32, usize)> = (0..all.len()).map(|i| (score(i), i)).collect();
     // Higher scores first; among equals, the order above.
-    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     let mut out: Vec<Choice> = ranked.into_iter().take(SHOWN).map(|(_, i)| all[i].clone()).collect();
     out.push(Choice { act: Act::Nothing, text: "nothing: they are only talking or thinking aloud".into() });
     out
+}
+
+/// For something that has to be in the window: its controls, and moving about the page.
+pub fn on_screen(controls: &[Control], said: &str, hints: &str) -> Vec<Choice> {
+    let mut all = pressable(controls, said);
+    all.extend(generic().into_iter().take(2));
+    ranked(all, said, hints)
 }
 
 // ------------------------------------------------------------------ what it is called
@@ -479,6 +518,16 @@ mod tests {
         assert!(list.iter().any(|c| c.text.contains("\"new window\" from this app's command palette")));
         let close = [control("button", "Close Calculator"), control("button", "Plus")];
         assert!(!options("", &close, &[], &[], &[], "two plus two", "add").iter().any(|c| c.text.contains("Close")));
+    }
+
+    #[test]
+    fn a_label_said_in_full_is_listed_first_and_a_stray_one_is_not_related() {
+        let control = |name: &str| Control { kind: "link", name: name.into(), rect: [0; 4] };
+        let mut all: Vec<Control> = (0..40).map(|i| control(&format!("Section {i} links and more"))).collect();
+        all.push(control("Links"));
+        assert_eq!(on_screen(&all, "go to the links section", "browse")[0].text, "press the link \"Links\"");
+        assert!(related("Dark mode", "turn on the dark theme") && related("Back", "previous folder back"));
+        assert!(!related("Save", "um, so, let me think"));
     }
 
     #[test]

@@ -794,40 +794,8 @@ impl Tree {
         }
     }
 
-    // ----------------------------------------------------------------- outline
-
     fn has_target(&self, at: usize) -> bool {
         self.below(at).into_iter().any(|i| self.nodes[i].visible && self.target(i))
-    }
-
-    /// A short view of one branch for the model: its usable things, and its parts as
-    /// branches to open. Returns (text, things that may be pressed, branches).
-    pub fn outline(&self, at: usize, limit: usize) -> (String, Vec<usize>, Vec<usize>) {
-        let (mut text, mut press, mut open) = (String::new(), Vec::new(), Vec::new());
-        let mut queue: Vec<usize> =
-            self.nodes.get(at).map_or(Vec::new(), |n| n.children.iter().rev().copied().collect());
-        while let Some(i) = queue.pop() {
-            if press.len() + open.len() >= limit {
-                break;
-            }
-            let node = &self.nodes[i];
-            if node.kind.control().is_none() && self.has_target(i) {
-                // A part with one thing in it is opened at once.
-                if node.children.len() == 1 {
-                    queue.extend(&node.children);
-                    continue;
-                }
-                let what = format!("{:?}", node.kind).to_lowercase();
-                text.push_str(&format!("{i}. [{what}] {}\n", node.name));
-                open.push(i);
-            } else if node.visible && self.target(i) && !node.name.is_empty() {
-                let state = node.state.as_ref().filter(|s| matches!(s.as_str(), "on" | "off" | "selected"));
-                let state = state.map_or(String::new(), |s| format!(" ({s})"));
-                text.push_str(&format!("{i}. {} {}{state}\n", node.kind.control().unwrap_or(""), node.name));
-                press.push(i);
-            }
-        }
-        (text, press, open)
     }
 
     /// Is one part of the window a picture with nothing in it to use? Its box.

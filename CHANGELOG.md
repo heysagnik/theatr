@@ -30,6 +30,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com), and versions 
   text is read and the answer shown. "Which messages are unread in WhatsApp" lists them.
 - "Open my unread mails" searches Gmail for them.
 - A pick the model is not sure of is no longer acted on.
+- Finding a control on screen and choosing what to do are one step. On requests drawn at random
+  from public data it is right more often and presses the wrong thing far less.
 - A change of mind ("the red folder, no, the blue one") is settled without the model; the step
   in which the model wrote out steps of its own is gone.
 - A switch that already shows what you asked for is left alone, as is a video already playing or paused.

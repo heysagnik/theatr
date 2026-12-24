@@ -225,9 +225,43 @@ pub fn search_box(c: &Control) -> bool {
             || name.starts_with("what do you want to play"))
 }
 
+/// "Type hello in the search box", "set the subject to weekly update", "search for lamps":
+/// what to write and the box it goes in. One box needs no name; of several, the one that is
+/// named, or for a search the search box.
+pub fn writing(words: &str, controls: &[Control]) -> Option<Command> {
+    let said = words.trim().trim_end_matches(['.', '!', '?']);
+    let lower = said.to_ascii_lowercase();
+    let verb = |list: &[&str]| list.iter().find(|v| lower.starts_with(**v)).map(|v| v.len());
+    // The text, and the words for where it goes.
+    let (text, place) = if let Some(at) = verb(&["type ", "write ", "enter ", "put "]) {
+        let (cut, mark) = [" into ", " in "].iter().filter_map(|m| lower.rfind(m).map(|i| (i, m.len()))).max()?;
+        (said.get(at..cut)?, said.get(cut + mark..)?)
+    } else if let Some(at) = verb(&["set the ", "change the "]) {
+        let cut = lower.find(" to ")?;
+        (said.get(cut + 4..)?, said.get(at..cut)?)
+    } else {
+        (said.get(verb(&["search for "])?..)?, "search")
+    };
+    let boxes = || controls.iter().filter(|c| ["textbox", "combobox"].contains(&c.kind));
+    let place = tokens(place);
+    let shared = |c: &Control| {
+        let label = tokens(&c.name);
+        place.iter().filter(|w| !["the", "a", "my"].contains(&w.as_str()) && label.iter().any(|l| alike(l, w))).count()
+    };
+    let most = boxes().map(shared).max().filter(|n| *n > 0)?;
+    let mut found = boxes().filter(|c| shared(c) == most);
+    let one = found.next()?;
+    let text = text.trim();
+    (found.next().is_none() && !text.is_empty() && text.split(' ').count() <= 12)
+        .then(|| Command { action: Action::Type(text.to_string()), target: Some(one.clone()) })
+}
+
 /// Commands that need no model: exact control names, keys and scrolling.
 pub fn obvious(words: &str, controls: &[Control]) -> Option<Command> {
     let said = words.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
+    // "Hit escape", "press the tab key".
+    let said = said.strip_prefix("hit ").map_or(said.clone(), |key| format!("press {key}"));
+    let said = said.replace("press the ", "press ").trim_end_matches(" key").to_string();
     let bare = |action| Some(Command { action, target: None });
     match said.as_str() {
         "scroll up" => return bare(Action::Scroll { up: true }),
