@@ -22,6 +22,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com), and versions 
 - "Copy the full mail" selects the open mail's text and copies it.
 - Unmuting reels and short videos, and "copy everything to Notepad".
 - Say "wait" or "no" to stop, then "go on" or what you meant instead ("no, the second one").
+- Theatr learns apps and sites as they are used: shortcuts, which menu a command is in, and a
+  site's own pages. "Learn this app" looks through all its menus.
+- Any command of VS Code, Windows Terminal or Office by name, through the app's own command box.
+- Sums said to the Calculator are typed into it.
 - A switch that already shows what you asked for is left alone, as is a video already playing or paused.
 
 ### Changed
@@ -33,6 +37,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com), and versions 
 - A task may press a plain button again on a new screen, and stops when it is going round in circles.
 
 ### Fixed
+- Noise without words no longer calls off what is running.
+- "Open" with something that is neither an app nor a site is looked for in the app in front.
 - "Close x" closes the tab of that name and never the whole browser window. "No" and
   "don't close" call off what is about to happen.
 - "Pause the music" pauses the music and not a video that also plays.

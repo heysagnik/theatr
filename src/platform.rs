@@ -96,6 +96,7 @@ impl Screen {
                 UIA_ValueValuePropertyId,
                 UIA_ValueIsReadOnlyPropertyId,
                 UIA_IsPasswordPropertyId,
+                UIA_AcceleratorKeyPropertyId,
             ] {
                 request.AddProperty(property)?;
             }
@@ -195,6 +196,15 @@ impl Screen {
         false
     }
 
+    /// Opens a menu, or shuts it again. It is never pressed, so nothing can be run.
+    pub fn unfold(&self, element: &IUIAutomationElement, open: bool) -> bool {
+        unsafe {
+            element
+                .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+                .is_ok_and(|p| if open { p.Expand() } else { p.Collapse() }.is_ok())
+        }
+    }
+
     /// For lookups that are about more than one window's controls.
     pub fn uia(&self) -> &IUIAutomation {
         &self.uia
@@ -272,6 +282,15 @@ fn raw(element: IUIAutomationElement, depth: usize, budget: &mut usize) -> Raw {
     node.visible =
         r.right > r.left && r.bottom > r.top && !unsafe { element.CachedIsOffscreen() }.is_ok_and(|o| o.as_bool());
     node.position = number(UIA_PositionInSetPropertyId).max(0) as u32;
+    node.extra = match kind_of {
+        Kind::Link | Kind::Document => text(UIA_ValueValuePropertyId),
+        Kind::MenuItem | Kind::Button => text(UIA_AcceleratorKeyPropertyId),
+        _ => String::new(),
+    };
+    // Half an address is no address.
+    if node.extra.len() > 200 {
+        node.extra.clear();
+    }
     let boxed = matches!(kind_of, Kind::Textbox | Kind::Combobox) && is(UIA_IsValuePatternAvailablePropertyId);
     node.state = if is(UIA_IsTogglePatternAvailablePropertyId) {
         Some(if number(UIA_ToggleToggleStatePropertyId) == ToggleState_On.0 { "on" } else { "off" }.into())

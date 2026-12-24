@@ -74,12 +74,24 @@ pub struct Node {
     pub visible: bool,
     /// Position in its set, where the app says.
     pub position: u32,
+    /// The address of a link or page, or the shortcut the app gives for a command.
+    pub extra: String,
 }
 
 impl Node {
     pub fn new(kind: Kind, name: &str, rect: [i32; 4]) -> Node {
         let name = name.trim().chars().take(NAME_LIMIT).collect();
-        Node { kind, name, rect, parent: 0, children: Vec::new(), state: None, visible: true, position: 0 }
+        Node {
+            kind,
+            name,
+            rect,
+            parent: 0,
+            children: Vec::new(),
+            state: None,
+            visible: true,
+            position: 0,
+            extra: String::new(),
+        }
     }
 }
 
@@ -234,6 +246,58 @@ impl Tree {
             }
             at = self.nodes[at].parent;
         }
+    }
+
+    fn is_command(&self, at: usize) -> bool {
+        let n = &self.nodes[at];
+        n.kind == Kind::MenuItem && n.visible && !n.name.is_empty()
+    }
+
+    /// The menus along the top of an app that are shut: two or more side by side.
+    pub fn menu_bar(&self) -> Vec<usize> {
+        let shut = |i: usize| self.is_command(i) && self.nodes[i].state.as_deref() == Some("collapsed");
+        let all: Vec<usize> = (1..self.nodes.len()).filter(|&i| shut(i)).collect();
+        let beside = |i: usize| all.iter().filter(|&&j| self.nodes[j].parent == self.nodes[i].parent).count();
+        all.iter().copied().filter(|&i| self.nodes[i].name != "System" && beside(i) >= 2).collect()
+    }
+
+    /// What a menu holds, as (name, shortcut), once opened: the commands that were not
+    /// there `before`. One that only opens a further menu is not a command.
+    pub fn commands_since(&self, before: &Tree) -> Vec<(String, String)> {
+        let there = |name: &str| (1..before.nodes.len()).any(|i| before.is_command(i) && before.nodes[i].name == name);
+        (1..self.nodes.len())
+            .filter(|&i| self.is_command(i) && !there(&self.nodes[i].name))
+            .filter(|&i| !matches!(self.nodes[i].state.as_deref(), Some("collapsed" | "expanded")))
+            .map(|i| (self.nodes[i].name.clone(), self.nodes[i].extra.clone()))
+            .collect()
+    }
+
+    /// The menu the person has open, and what it holds.
+    pub fn open_menu(&self) -> Option<(String, Vec<(String, String)>)> {
+        let open = |i: &usize| self.is_command(*i) && self.nodes[*i].state.as_deref() == Some("expanded");
+        let mut opened = (1..self.nodes.len()).filter(open);
+        let (Some(menu), None) = (opened.next(), opened.next()) else { return None };
+        let items = (1..self.nodes.len())
+            .filter(|&i| self.is_command(i) && i != menu && self.nodes[i].parent != self.nodes[menu].parent)
+            .filter(|&i| self.nodes[i].state.as_deref() != Some("collapsed"))
+            .map(|i| (self.nodes[i].name.clone(), self.nodes[i].extra.clone()))
+            .collect();
+        Some((self.nodes[menu].name.clone(), items))
+    }
+
+    /// The address of the page shown.
+    pub fn address(&self) -> Option<&str> {
+        let page = self.nodes.iter().find(|n| n.kind == Kind::Document && n.extra.starts_with("https://"))?;
+        Some(&page.extra)
+    }
+
+    /// The links a site puts in its own navigation, as (name, address).
+    pub fn site_links(&self) -> Vec<(String, String)> {
+        (1..self.nodes.len())
+            .filter(|&i| self.nodes[i].kind == Kind::Link && !self.nodes[i].extra.is_empty())
+            .filter(|&i| self.inside(i, Kind::Navigation) || self.inside(i, Kind::Header))
+            .map(|i| (self.nodes[i].name.clone(), self.nodes[i].extra.clone()))
+            .collect()
     }
 
     pub fn element(&self, at: usize) -> Option<&IUIAutomationElement> {

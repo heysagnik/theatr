@@ -5,26 +5,118 @@ is asked only for what code cannot settle. The pointer then does it as a person 
 
 ## Flow
 
-```
-What you say
-   |
-Alt+Space opens the microphone -> speech to text (the words go on as heard)
-   |
-Grammar (intent.rs) -> Windows actions: apps, sites, keys, volume, timers, windows
-   | on screen, or a longer task
-   v
-TREE     one cached UI Automation read (tree.rs, platform.rs)
-FIND     by code: ordinals, "in the sidebar", "next to X", the item's own Play button
-  else   likeness of names -> the model (flat list, or an outline opened branch by branch)
-  else   vision: OCR, then LFM3-VL on the picture (only the opaque pane, if there is one)
-   v
-GATE     risky? ambiguous (ask)? allowed?
-DRIVE    scroll into view, move the pointer, hit-test, click, type (drive.rs)
-CHECK    tree again: dialog gone, state changed, screen changed; else say so
+### From words to a plan
+
+```mermaid
+flowchart TD
+    mic(["You speak (Alt+Space)"]) --> ears["<b>Ears</b><br/>sound to words"]
+    ears --> grammar{"<b>Grammar</b><br/>exact command?"}
+    grammar -->|"unsure"| choose["<b>Choose</b><br/>pick from what can be done now"]
+    grammar -->|"yes, or a longer task"| plan
+    grammar -->|"correction, or two in one"| route["<b>Route</b><br/>steps, checked against the words"]
+    choose <-->|"nothing fits: look, try again"| learn["<b>Learn</b><br/>read the app's menus, once"]
+    choose --> plan
+    route --> plan
+    plan(["<b>Plan</b><br/>steps, one control, or a task"])
+
+    classDef model fill:#6d4aff,stroke:#4c2fd6,color:#ffffff
+    classDef code fill:#1f6feb,stroke:#1554b8,color:#ffffff
+    classDef plan fill:#1a7f4b,stroke:#12603a,color:#ffffff
+    class ears,choose,route model
+    class grammar,learn code
+    class mic,plan plan
 ```
 
-A task of several steps loops over TREE, choose one tool, GATE, DRIVE, CHECK
-(`harness.rs`, `agent/task.rs`). It stays in the one window it started in or opened.
+Purple asks a model, blue is code alone, green is where you or the result comes in.
+
+### From a plan to a click
+
+```mermaid
+flowchart TD
+    tree["<b>Tree</b><br/>read the window"] --> find{"<b>Find</b><br/>can code tell?"}
+    find -->|"yes"| gate
+    find -->|"no"| ask["<b>Model</b><br/>picks from the list"]
+    ask --> gate{"<b>Gate</b><br/>allowed? risky?"}
+    ask -->|"not in the tree"| look["<b>Vision</b><br/>text, then the picture"]
+    look --> gate
+    gate -->|"go"| drive["<b>Drive</b><br/>move, click, type"]
+    gate -->|"not sure"| person(["Asks you, or waits"])
+    drive --> check["<b>Check</b><br/>did it change?"]
+    check --> finish(["Says what happened"])
+    check -->|"task goes on"| tree
+
+    classDef model fill:#6d4aff,stroke:#4c2fd6,color:#ffffff
+    classDef code fill:#1f6feb,stroke:#1554b8,color:#ffffff
+    classDef plan fill:#1a7f4b,stroke:#12603a,color:#ffffff
+    class ask,look model
+    class tree,find,gate,drive,check code
+    class person,finish plan
+```
+
+| Stage | What it does | Where |
+| --- | --- | --- |
+| Ears | Silero VAD cuts the sound into utterances, Cohere Transcribe makes words, early guesses first | `ears.rs`, `models.rs` |
+| Grammar | exact, common commands at once, with no model | `intent.rs`, `know.rs` |
+| Choose | the model picks a number from what can be done now | `choose.rs` |
+| Route | the model writes steps, each checked against the words | `route.rs` |
+| Learn | reads menus and site links, and remembers them | `shortcuts.rs` |
+| Steps | Windows actions | `agent.rs`, `desktop.rs` |
+| Task | several steps in one window | `harness.rs`, `agent/task.rs` |
+| Tree, Find | ordinals, "in the sidebar", "next to X", likeness of names | `tree.rs`, `planner.rs` |
+| Vision | what the tree does not have, in the opaque pane only if there is one | `vision.rs` |
+| Drive | scrolls into view, moves the pointer, hit-tests, clicks, types | `drive.rs` |
+
+A task loops over TREE, choose one tool, GATE, DRIVE, CHECK. It stays in the one window it
+started in or opened.
+
+## Threads
+Each has one job and works on the newest item only, so nothing queues behind a slow model.
+
+| Thread | Job |
+| --- | --- |
+| observe | reads the window as a tree when sound that may be speech starts, and learns from it |
+| warm | gives the model the control list early, so the answer comes sooner |
+| infer | words to plan: grammar, choose, route, find |
+| execute | carries out the plan; the only one that touches the screen |
+| ring | timers |
+
+Every request has a version. Newer words make a new one, and work for an old version is
+dropped. Plans made from a guess are held until the sentence ends. Sound without words calls
+nothing off. Pointer in the top left corner or Ctrl+Alt+Q stops everything.
+
+## The model
+Two `llama-server` processes on this computer: speech on the CPU, LFM3-VL-2B (4-bit) for
+everything else. Slots keep prompts cached apart: 0 finding a control, 1 naming and routing,
+2 choosing, tasks, writing and pictures, 3 warming.
+
+It chooses and does not write plans, because that is what a model this small does well:
+1. **Name**: "connect my headphones" becomes a few names an app might use, or "talk".
+2. **List**: controls on screen, the app's known features, what was learned, the app's command
+   palette, apps that were named, common keys. Ranked by shared words; at most ten, plus "nothing".
+3. **Pick**: a number, held to the list by a schema, with how sure it is. Two controls it cannot
+   tell apart are asked about.
+
+It is also told what was just done, for "send it" or "answer him". Closing, and anything risky,
+is on the list only when asked for.
+
+`choose::eval` scores this on made-up screens, part of them never used for tuning:
+`MODEL_URL=http://127.0.0.1:8091 cargo test --release choose::eval -- --ignored --nocapture`
+
+## Learning apps and sites
+`shortcuts.rs` remembers how to use what it has seen, in `shortcuts.json` beside the logs, and
+only in memory when history is off:
+- **shortcuts** written on menus and buttons, or that the app reports;
+- **which menu a command is in**, from a menu you have open, or by looking through the menus:
+  once, when a request fits nothing on screen, or when you say "learn this app". Menus are
+  opened and shut, and nothing in them is pressed;
+- **a site's pages**, from the links in its own navigation, gone to through the address bar.
+
+Not learned: anything in a private window; shortcuts shown by web pages; addresses with a query
+or on another site; names that look like files; anything risky, closing or signing out. What is
+read back from disk passes the same checks.
+
+VS Code, Windows Terminal and Office also have a box that runs any command by name; one of the
+listed choices uses it.
 
 ## The tree
 - Unnamed wrappers are dropped; regions (main, navigation, sidebar, header, footer),
@@ -90,10 +182,14 @@ To teach another, add one entry to `FLOWS` and a case in `harness/sim.rs`.
 - `World`: how the loop sees and acts (real desktop, or the simulated one in `harness/sim.rs`).
 - `Model`: how a tool is chosen. Only the local model is connected.
 
-## Weak points (as of 2026-12-24)
+## Weak points (as of 2026-12-25)
 - "The screen changed" is weak proof; a busy page can change by itself.
 - The tree is read in one call that cannot be interrupted (3 s limit per call to the app).
 - No planning: the task loop picks the next step only.
+- Choosing is right about two times in three on made-up requests it was not tuned on.
+- Only menus along the top of a window can be looked through; ribbons, right-click menus and
+  submenus cannot. Nor can VS Code's, which do not say that they open: its command palette is
+  used instead.
 - Vision with a 2B model is wrong about one time in twelve on unfamiliar screens.
 
 ## Listening

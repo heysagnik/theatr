@@ -189,6 +189,19 @@ pub enum Step {
         what: String,
         said: String,
     },
+    /// Looks through the menus of the app in front to learn what it can do; then does what
+    /// was said, if anything was.
+    Explore(Option<String>),
+    /// A command, from the menu it was learned to be in.
+    Menu {
+        menu: &'static str,
+        item: &'static str,
+    },
+    /// A page of the site in front, by the address its own link gave.
+    Visit {
+        name: &'static str,
+        url: &'static str,
+    },
     /// "search for x": the window's own search box if it has one, else the web.
     Search(String),
     /// "google x", "search the web for x": always the web.
@@ -939,6 +952,13 @@ fn clause(words: &str, tokens: &[Token]) -> Vec<Step> {
     }
     if said.is_empty() {
         return Vec::new();
+    }
+    if let ["learn", "this" | "the", "app" | "application" | "program"]
+    | ["learn" | "read", "the" | "its" | "all", "menus"]
+    | ["look" | "go", "through", "the" | "its" | "all", "menus"]
+    | ["learn", "how", "to", "use", "this", "app" | "application" | "program"] = said
+    {
+        return vec![Step::Explore(None)];
     }
     let rest = &tokens[skipped..];
     let whole = &words[tokens[0].start..tokens[tokens.len() - 1].end];
@@ -2074,6 +2094,10 @@ fn site(said: &[&str]) -> Option<(&'static str, usize)> {
         ["github", ..] => ("github", 1),
         ["reddit", ..] => ("reddit", 1),
         ["netflix", ..] => ("netflix", 1),
+        ["instagram" | "insta", ..] => ("instagram", 1),
+        ["facebook", ..] => ("facebook", 1),
+        ["flipkart", ..] => ("flipkart", 1),
+        ["stack", "overflow", ..] => ("stack overflow", 2),
         ["linkedin", ..] => ("linkedin", 1),
         ["maps", ..] => ("maps", 1),
         ["drive", ..] => ("drive", 1),

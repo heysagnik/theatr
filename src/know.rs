@@ -83,6 +83,8 @@ const APPS: &[App] = &[
             (&["find on page", "find in page"], Keys(&[&[CTRL, k('F')]])),
             (&["clear browsing data", "clear history", "clear cache"], Keys(&[&[CTRL, SHIFT, DELETE]])),
             (&["address bar"], Keys(&[&[CTRL, k('L')]])),
+            (&["tab search", "search tab", "find tab"], Keys(&[&[CTRL, SHIFT, k('A')]])),
+            (&["page source"], Keys(&[&[CTRL, k('U')]])),
         ],
     },
     App {

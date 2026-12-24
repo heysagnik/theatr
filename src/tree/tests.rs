@@ -256,3 +256,24 @@ fn held_out() {
     }
     println!("held out: {right}/{} right, {wrong_action} wrong actions", SHOW.len());
 }
+
+#[test]
+fn an_open_menu_says_what_it_holds() {
+    let item = |name: &str, state: Option<&str>, keys: &str| {
+        let mut n = Node::new(Kind::MenuItem, name, [0, 0, 50, 20]);
+        n.state = state.map(str::to_string);
+        n.extra = keys.into();
+        Raw::new(n, Vec::new())
+    };
+    let app = |file: &str, popup: Vec<Raw>| {
+        let bar = vec![item("File", Some(file), ""), item("View", Some("collapsed"), "")];
+        window(vec![n(Kind::Menu, "bar", [0, 0, 100, 20], bar), n(Kind::Menu, "popup", [0, 20, 100, 90], popup)])
+    };
+    let before = app("collapsed", Vec::new());
+    assert_eq!(before.menu_bar().len(), 2);
+    assert_eq!(before.open_menu(), None);
+    let after = app("expanded", vec![item("Save", None, "Ctrl+S"), item("Recent", Some("collapsed"), "")]);
+    let save = vec![("Save".to_string(), "Ctrl+S".to_string())];
+    assert_eq!(after.commands_since(&before), save);
+    assert_eq!(after.open_menu(), Some(("File".to_string(), save)));
+}

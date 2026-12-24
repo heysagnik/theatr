@@ -320,12 +320,33 @@ impl Agent {
             snapshot.tree = Arc::new(tree.unwrap_or_default());
             snapshot.seen = ticket;
             self.fresh.notify_all();
-            if let Some(window) = snapshot.window {
-                let program = app_win::exe_name(window).unwrap_or_default();
-                shortcuts::learn(&program, &snapshot.tree.controls(500), self.options.history);
-                self.warm.put(planner::listing(&planner::select(&snapshot.tree.controls(500), "", 80)));
+            let (window, tree) = (snapshot.window, snapshot.tree.clone());
+            drop(snapshot);
+            if let Some(window) = window {
+                self.warm.put(planner::listing(&planner::select(&tree.controls(500), "", 80)));
+                self.learn(window, &tree);
             }
         }
+    }
+
+    /// Remembers what the window shows of how to use it: an app's shortcuts and open menu,
+    /// or a site's own links. Nothing is learned from a private window. Returns the name
+    /// it is remembered by.
+    fn learn(&self, window: Window, tree: &Tree) -> String {
+        let program = app_win::exe_name(window).unwrap_or_default();
+        let keep = self.options.history;
+        if !desktop::is_browser(&program) {
+            shortcuts::learn(&program, &tree.controls(500), keep);
+            if let Some(menu) = tree.open_menu() {
+                shortcuts::learn_menus(&program, &[menu], keep);
+            }
+            return program;
+        }
+        let Some(site) = tree.address().and_then(shortcuts::site) else { return String::new() };
+        if !desktop::private_window(window) {
+            shortcuts::learn_site(&site, &tree.site_links(), keep);
+        }
+        site
     }
 
     // ------------------------------------------------------------------- intent
@@ -645,6 +666,15 @@ impl Agent {
                         _ => self.on_screen(version, &words, ticket),
                     }
                 }
+                // "Open new window in VS Code": not an app, a site or anything in sight.
+                [Step::Open(name)] if !correcting && desktop::resolve(name).is_none() => {
+                    match self.choose(version, &words, true, ticket) {
+                        Some(Chosen::Here(here)) => Some(Work::Here(here)),
+                        Some(Chosen::Steps(steps)) => Some(Work::Steps(steps)),
+                        Some(Chosen::Asked) => None,
+                        _ => Some(Work::Steps(steps)),
+                    }
+                }
                 _ => {
                     self.log("planned", json!({"action": "steps", "steps": format!("{steps:?}"), "ms": 0}));
                     Some(Work::Steps(steps))
@@ -718,6 +748,13 @@ impl Agent {
         let start = Instant::now();
         let (window, tree) = self.view(ticket);
         let front = window.map(platform::title_of).unwrap_or_default();
+        // A sum said to the calculator is typed into it.
+        if front.ends_with("Calculator") {
+            if let Some(keys) = choose::sum(words) {
+                let keys = keys.chars().filter_map(calculator_key).map(|k| Step::Keys("calculate", k)).collect();
+                return Some(Chosen::Steps(keys));
+            }
+        }
         // What was just done, for "send it", "answer him", "the other one".
         let last = self.last.lock().unwrap().clone().filter(|(when, _)| when.elapsed() < MEMORY);
         let last = last.map_or(String::new(), |(_, steps)| steps.iter().map(doing).collect::<Vec<_>>().join(", "));
@@ -734,8 +771,7 @@ impl Agent {
         let controls = if window.is_some() { tree.controls(500) } else { Vec::new() };
         let program = window.and_then(app_win::exe_name).unwrap_or_default();
         let features = know::features(&program);
-        shortcuts::learn(&program, &controls, self.options.history);
-        let learned = shortcuts::known(&program);
+        let learned = window.map(|w| shortcuts::known(&self.learn(w, &tree))).unwrap_or_default();
         // Apps or sites that the words, or the model's names for them, call by name.
         let named: Vec<String> = format!("{words} {hints}")
             .to_lowercase()
@@ -750,7 +786,7 @@ impl Agent {
                 }
                 all
             });
-        let options = choose::options(&controls, &features, &learned, &named, words, &hints);
+        let options = choose::options(&program, &controls, &features, &learned, &named, words, &hints);
         let reply = self.brain.complete(&choose::picking(&front, &last, words, &options)).inspect_err(|e| {
             self.log("error", json!({"choose": e.to_string()}));
         });
@@ -763,6 +799,16 @@ impl Agent {
         );
         if !self.current(version) {
             return Some(Chosen::Asked);
+        }
+        // Nothing here fits. A person would look through the menus, once.
+        let asked = sure || route::worth_asking(words);
+        let lost = match pick.act {
+            choose::Act::Nothing => asked,
+            _ => sure_of_it < 0.7 && !choose::related(&pick.text, &format!("{words} {hints}")),
+        };
+        let menus = !desktop::is_browser(&program) && !shortcuts::explored(&program) && !tree.menu_bar().is_empty();
+        if lost && menus && !self.dictating.load(Ordering::SeqCst) {
+            return Some(Chosen::Steps(vec![Step::Explore(Some(words.into()))]));
         }
         // Two controls the model could not tell apart: the person says which.
         if let (true, Some(other), choose::Act::Press(first)) = (sure_of_it < 0.5, second, &pick.act) {
@@ -782,9 +828,11 @@ impl Agent {
             choose::Act::Feature(name) => {
                 Chosen::Steps(vec![Step::Feature { app: String::new(), what: (*name).into(), said: words.into() }])
             }
-            choose::Act::Shortcut(learned) => {
-                Chosen::Steps(learned.keys.iter().map(|keys| Step::Keys(learned.name, keys)).collect())
-            }
+            choose::Act::Shortcut(learned) => Chosen::Steps(match learned.way {
+                shortcuts::Way::Keys(keys) => keys.iter().map(|keys| Step::Keys(learned.name, keys)).collect(),
+                shortcuts::Way::Menu => vec![Step::Menu { menu: learned.written, item: learned.name }],
+                shortcuts::Way::Page => vec![Step::Visit { name: learned.name, url: learned.written }],
+            }),
             choose::Act::Open(name) => Chosen::Steps(vec![Step::Open(name.clone())]),
             choose::Act::Do(steps) => Chosen::Steps(steps.clone()),
             choose::Act::Nothing if sure => return None,
@@ -1389,6 +1437,44 @@ impl Agent {
                         return Ok(None);
                     }
                 }
+            }
+            Step::Menu { menu, item } => {
+                desktop::use_menu(screen, front()?, menu, item, alive)?;
+                format!("Chose {item} from {menu}")
+            }
+            Step::Visit { name, url } => {
+                desktop::visit(front()?, url, alive)?;
+                format!("Went to {name}")
+            }
+            Step::Explore(then) => {
+                let window = front()?;
+                let program = app_win::exe_name(window).unwrap_or_default();
+                if desktop::is_browser(&program) {
+                    return Err("I learn a website's pages as you visit it, so there is nothing to look through");
+                }
+                desktop::bring_front(window);
+                let menus = desktop::read_menus(screen, window, alive);
+                let count: usize = menus.iter().map(|(_, items)| items.len()).sum();
+                shortcuts::learn_menus(&program, &menus, self.options.history);
+                shortcuts::looked(&program);
+                self.log("learned", json!({"app": program, "menus": menus.len(), "commands": count}));
+                if !alive() {
+                    return Err("called off");
+                }
+                let Some(said) = then else {
+                    if count == 0 {
+                        return Err("this app has no menus I can read");
+                    }
+                    return Ok(Some(format!("Looked through {} menus and learned them", menus.len())));
+                };
+                let version = self.version.load(Ordering::SeqCst);
+                match self.choose(version, said, true, self.glance()) {
+                    Some(Chosen::Here(here)) => self.carry_out(here, alive, screen, cursor, field)?,
+                    Some(Chosen::Steps(steps)) => self.follow(&steps, alive, screen, cursor, field)?,
+                    Some(Chosen::Asked | Chosen::Talk) => {}
+                    None => return Err("I looked through the menus too, and could not find that"),
+                }
+                return Ok(None);
             }
             Step::Split(names) => desktop::split(screen, names, front().ok(), alive)?,
             Step::Create { name, ending, place } => {
@@ -2221,6 +2307,21 @@ fn shuts_window(words: &str, window: Window, target: &Control) -> bool {
     named && (right - 75..=right).contains(&x) && (top..top + 60).contains(&y)
 }
 
+/// The key for one character of a sum.
+fn calculator_key(c: char) -> Option<&'static [u16]> {
+    const DIGITS: [[u16; 1]; 10] = [[0x30], [0x31], [0x32], [0x33], [0x34], [0x35], [0x36], [0x37], [0x38], [0x39]];
+    Some(match c {
+        '0'..='9' => &DIGITS[c as usize - '0' as usize],
+        '+' => &[0x6B],
+        '-' => &[0x6D],
+        '*' => &[0x6A],
+        '/' => &[0x6F],
+        '.' => &[0x6E],
+        '=' => &[0x0D],
+        _ => return None,
+    })
+}
+
 /// What a step is doing, for the pill.
 fn doing(step: &Step) -> String {
     match step {
@@ -2255,6 +2356,9 @@ fn doing(step: &Step) -> String {
         Step::OpenSelected => "Opening it".into(),
         Step::Split(_) => "Splitting the screen".into(),
         Step::Feature { what, .. } => format!("Going to {what}"),
+        Step::Explore(_) => "Looking through the menus".into(),
+        Step::Menu { menu, item } => format!("Choosing {item} from {menu}"),
+        Step::Visit { name, .. } => format!("Going to {name}"),
         Step::Create { ending, .. } => if ending.is_empty() { "Making a folder" } else { "Making a file" }.into(),
         Step::EditFile(name) => format!("Opening {name}"),
         Step::CopyFile { name, cut } => format!("{} {name}", if *cut { "Cutting" } else { "Copying" }),

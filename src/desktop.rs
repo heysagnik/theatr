@@ -33,6 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::drive;
 use crate::intent::{Kind, Media, Verb, Volume, Which, Who};
 use crate::know::How;
+use crate::tree::Tree;
 use crate::{app_win, platform};
 
 pub struct Win {
@@ -253,6 +254,12 @@ fn browsing_privately() -> Option<Win> {
     windows().into_iter().find(|w| is_browser(&w.exe) && !w.minimized).filter(is_private)
 }
 
+/// Is this a private window, from which nothing may be remembered? One that is not
+/// listed counts as private.
+pub fn private_window(window: platform::Window) -> bool {
+    windows().iter().find(|w| w.window == window).is_none_or(is_private)
+}
+
 fn web_address(url: &str) -> bool {
     url.starts_with("https://") || url.starts_with("http://")
 }
@@ -329,6 +336,10 @@ pub fn search_site(site: &str, query: &str) -> Result<(), &'static str> {
         "drive" | "google drive" => format!("https://drive.google.com/drive/search?q={q}"),
         "images" | "google images" => format!("https://www.google.com/search?tbm=isch&q={q}"),
         "netflix" => format!("https://www.netflix.com/search?q={q}"),
+        "instagram" => format!("https://www.instagram.com/explore/search/keyword/?q={q}"),
+        "facebook" => format!("https://www.facebook.com/search/top?q={q}"),
+        "flipkart" => format!("https://www.flipkart.com/search?q={q}"),
+        "stack overflow" => format!("https://stackoverflow.com/search?q={q}"),
         "linkedin" => format!("https://www.linkedin.com/search/results/all/?keywords={q}"),
         "x" | "twitter" => format!("https://x.com/search?q={q}"),
         _ => return search_web(&format!("{query} {site}")),
@@ -1148,6 +1159,100 @@ pub fn use_feature(
         }
     }
     Ok(false)
+}
+
+/// Opens a menu and waits for what it holds.
+fn open_menu(
+    screen: &platform::Screen,
+    window: platform::Window,
+    before: &Tree,
+    menu: usize,
+    alive: &dyn Fn() -> bool,
+) -> Option<Tree> {
+    if !screen.unfold(before.element(menu)?, true) {
+        return None;
+    }
+    let start = Instant::now();
+    while alive() && start.elapsed() < Duration::from_millis(1200) {
+        std::thread::sleep(Duration::from_millis(80));
+        if let Some(now) = screen.tree(window).ok().filter(|t| !t.commands_since(before).is_empty()) {
+            return Some(now);
+        }
+    }
+    None
+}
+
+fn shut_menu(screen: &platform::Screen, window: platform::Window, before: &Tree, menu: usize) {
+    if let Some(element) = before.element(menu) {
+        screen.unfold(element, false);
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    // Escape goes to whatever is in front, so only when that is this window.
+    if in_front(window) && screen.tree(window).is_ok_and(|t| !t.commands_since(before).is_empty()) {
+        platform::chord(&[VK_ESCAPE.0]);
+        std::thread::sleep(Duration::from_millis(80));
+    }
+}
+
+/// A menu's name and what it holds, as (name, shortcut).
+pub type Menu = (String, Vec<(String, String)>);
+
+/// Looks through an app's menus as a person new to it would: opens each, reads it and
+/// shuts it. Nothing in them is pressed. Ends when the person takes over.
+pub fn read_menus(screen: &platform::Screen, window: platform::Window, alive: &dyn Fn() -> bool) -> Vec<Menu> {
+    let mut found = Vec::new();
+    let Ok(before) = screen.tree(window) else { return found };
+    for menu in before.menu_bar().into_iter().take(14) {
+        if !alive() || platform::hands_on() {
+            break;
+        }
+        if let Some(now) = open_menu(screen, window, &before, menu, alive) {
+            found.push((before.nodes[menu].name.clone(), now.commands_since(&before)));
+        }
+        shut_menu(screen, window, &before, menu);
+    }
+    found
+}
+
+/// Runs a command from the menu it was learned to be in.
+pub fn use_menu(
+    screen: &platform::Screen,
+    window: platform::Window,
+    menu: &str,
+    item: &str,
+    alive: &dyn Fn() -> bool,
+) -> Result<(), &'static str> {
+    if !bring_front(window) {
+        return Err("that window would not come forward");
+    }
+    let before = screen.tree(window).map_err(|_| "I cannot read that window")?;
+    let at = before.menu_bar().into_iter().find(|&i| before.nodes[i].name == menu).ok_or("I cannot see that menu")?;
+    let now = open_menu(screen, window, &before, at, alive).ok_or("that menu would not open")?;
+    let wanted = (1..now.nodes.len()).find(|&i| {
+        now.nodes[i].kind == crate::tree::Kind::MenuItem && crate::shortcuts::names(&now.nodes[i].name, item)
+    });
+    let pressed = alive() && wanted.and_then(|i| now.element(i)).is_some_and(|element| screen.activate(element, false));
+    if !pressed {
+        shut_menu(screen, window, &before, at);
+        return Err("that is not in the menu any more");
+    }
+    Ok(())
+}
+
+/// Goes to an address in the tab that is open, through the address bar.
+pub fn visit(window: platform::Window, url: &str, alive: &dyn Fn() -> bool) -> Result<(), &'static str> {
+    if !web_address(url) || !bring_front(window) {
+        return Err("I could not go to that page");
+    }
+    if !platform::chord(&[VK_CONTROL.0, b'L' as u16]) {
+        return Err("Windows did not accept the keys");
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    drive::write(url, alive)?;
+    // The browser may have finished the address with one visited before.
+    platform::chord(&[VK_DELETE.0]);
+    platform::chord(&[VK_RETURN.0]);
+    Ok(())
 }
 
 // ---- window verbs ----
@@ -2951,6 +3056,55 @@ mod tests {
         assert!(entered);
         assert_eq!((shown.is_some(), inside.is_some_and(|p| p.ends_with("Galileo"))), (true, true));
         assert_eq!((picked, copied, files), (Ok("Notes.txt".to_string()), Ok(()), 2));
+    }
+
+    /// Counts what could be learned from the windows that are open. Touches nothing.
+    #[test]
+    #[ignore]
+    fn live_learnable() {
+        let screen = platform::Screen::new().unwrap();
+        for w in windows().iter().filter(|w| !w.minimized) {
+            let start = Instant::now();
+            let Ok(tree) = screen.tree(w.window) else { continue };
+            let ms = start.elapsed().as_millis();
+            let (menus, links) = (tree.menu_bar().len(), tree.site_links().len());
+            println!("{}: {menus} menus, {links} site links, page {}, {ms} ms", w.exe, tree.address().is_some());
+        }
+    }
+
+    /// Reads the menus of a program opened here, uses one that was learned, and closes it.
+    #[test]
+    #[ignore]
+    fn live_menus() {
+        platform::dpi_aware();
+        let screen = platform::Screen::new().unwrap();
+        assert!(!windows().iter().any(|w| w.exe == "msinfo32.exe"), "already open: the person's");
+        let mut child = std::process::Command::new("msinfo32.exe").spawn().unwrap();
+        let start = Instant::now();
+        let window = loop {
+            if let Some(w) = windows().into_iter().find(|w| w.exe == "msinfo32.exe") {
+                break w.window;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "did not open");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        ready(&screen, window, &|| true);
+        let front = bring_front(window);
+        let start = Instant::now();
+        let menus = read_menus(&screen, window, &|| true);
+        println!("front {front}, {} ms: {menus:?}", start.elapsed().as_millis());
+        crate::shortcuts::learn_menus("msinfo32.exe", &menus, false);
+        let known = crate::shortcuts::known("msinfo32.exe");
+        println!("learned {known:?}");
+        let left = screen.tree(window).unwrap().commands_since(&Tree::default()).len();
+        let by_menu = known.iter().find(|l| l.way == crate::shortcuts::Way::Menu && l.name.starts_with("About"));
+        let used = by_menu.map(|l| use_menu(&screen, window, l.written, l.name, &|| true));
+        std::thread::sleep(Duration::from_millis(500));
+        let dialog = screen.tree(window).is_ok_and(|t| t.has_dialog());
+        println!("open after {left}; used {used:?}; dialog {dialog}");
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(!known.is_empty() && used == Some(Ok(())));
     }
 
     #[test]

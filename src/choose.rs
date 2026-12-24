@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use crate::intent::{Media, Step, Volume};
 use crate::planner;
 use crate::platform::Control;
+use crate::shortcuts::Way;
 
 pub const SHOWN: usize = 10;
 
@@ -20,7 +21,7 @@ pub enum Act {
     Press(Control),
     /// Something the app in front does, by its name in `know.rs`.
     Feature(&'static str),
-    /// A shortcut learned from the app's own menus.
+    /// Something learned from the app's own menus, or a site's own links.
     Shortcut(crate::shortcuts::Learned),
     Open(String),
     Do(Vec<Step>),
@@ -121,9 +122,100 @@ fn generic() -> Vec<Choice> {
     ]
 }
 
+/// Whether a choice has any word in common with what was said or meant.
+pub fn related(text: &str, said: &str) -> bool {
+    let have: Vec<String> = words(text).iter().map(|w| stem(w)).collect();
+    words(said).iter().filter(|w| !LOOSE.contains(&w.as_str())).any(|w| have.contains(&stem(w)))
+}
+
 /// What can be done now, the likeliest first, at most `SHOWN` and then "nothing".
 /// `hints` are the model's words for what is meant; `apps` are apps the words name.
+/// Apps that run any of their commands by name from a box: the keys that open it.
+const PALETTES: &[(&str, &[u16])] = &[
+    ("code.exe", &[0x11, 0x10, 0x50]),
+    ("cursor.exe", &[0x11, 0x10, 0x50]),
+    ("windsurf.exe", &[0x11, 0x10, 0x50]),
+    ("windowsterminal.exe", &[0x11, 0x10, 0x50]),
+    ("winword.exe", &[0x12, 0x51]),
+    ("excel.exe", &[0x12, 0x51]),
+    ("powerpnt.exe", &[0x12, 0x51]),
+    ("outlook.exe", &[0x12, 0x51]),
+];
+
+/// Anything else the app can do, by name, from its command box: what makes every one of
+/// VS Code's commands reachable without a list of them.
+fn palette(program: &str, hints: &str) -> Option<Choice> {
+    let (_, keys) = PALETTES.iter().find(|(p, _)| p.eq_ignore_ascii_case(program))?;
+    let what = hints.split("  ").map(str::trim).find(|p| !p.is_empty())?.to_string();
+    Some(Choice {
+        act: Act::Do(vec![
+            Step::Keys("open the command box", keys),
+            Step::Type(what.clone()),
+            Step::Keys("press enter", &[0x0D]),
+        ]),
+        text: format!("run the command \"{what}\" from this app's command palette"),
+    })
+}
+
+/// Words that ask for a sum ("two plus 4", "12 divided by 3") as calculator keys.
+pub fn sum(said: &str) -> Option<String> {
+    const SMALL: [&str; 21] = [
+        "zero",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+        "fourteen",
+        "fifteen",
+        "sixteen",
+        "seventeen",
+        "eighteen",
+        "nineteen",
+        "twenty",
+    ];
+    let mut out = String::new();
+    let mut number_last = false;
+    for w in said.to_lowercase().split(|c: char| !(c.is_alphanumeric() || c == '.' || "+-*/x".contains(c))) {
+        let w = w.trim_end_matches('.');
+        let number = if !w.is_empty() && w.chars().all(|c| c.is_ascii_digit() || c == '.') {
+            Some(w.to_string())
+        } else {
+            SMALL.iter().position(|s| *s == w).map(|n| n.to_string())
+        };
+        let op = match w {
+            "plus" | "+" | "add" => Some('+'),
+            "minus" | "-" | "less" => Some('-'),
+            "times" | "x" | "*" | "multiplied" | "into" => Some('*'),
+            "divided" | "over" | "/" => Some('/'),
+            _ => None,
+        };
+        match (number, op) {
+            (Some(n), _) if !number_last => {
+                out.push_str(&n);
+                number_last = true;
+            }
+            (None, Some(op)) if number_last => {
+                out.push(op);
+                number_last = false;
+            }
+            _ => {}
+        }
+    }
+    let ops = out.chars().filter(|c| "+-*/".contains(*c)).count();
+    (ops > 0 && number_last).then(|| out + "=")
+}
+
 pub fn options(
+    program: &str,
     controls: &[Control],
     features: &[&'static str],
     learned: &[crate::shortcuts::Learned],
@@ -136,7 +228,11 @@ pub fn options(
     let mut seen: Vec<&str> = Vec::new();
     for c in controls {
         let name = c.name.trim();
-        if name.is_empty() || seen.contains(&name) || (planner::risky(name) && !risky_asked) {
+        // Closing is asked for by name; the window's own close is never a guess.
+        let closes = name.to_lowercase().split_whitespace().next().is_some_and(|w| w == "close");
+        let close_asked = ["close", "quit", "exit"].iter().any(|w| said.to_lowercase().contains(w));
+        if name.is_empty() || seen.contains(&name) || (planner::risky(name) && !risky_asked) || (closes && !close_asked)
+        {
             continue;
         }
         seen.push(name);
@@ -157,9 +253,14 @@ pub fn options(
             .filter(|l| !features.iter().any(|f| lower(l.name) == *f))
             .map(|l| Choice {
                 act: Act::Shortcut(l.clone()),
-                text: format!("{} ({}, a shortcut of this app)", l.name, l.written),
+                text: match l.way {
+                    Way::Keys(_) => format!("{} ({}, a shortcut of this app)", l.name, l.written),
+                    Way::Menu => format!("{} (in the {} menu of this app)", l.name, l.written),
+                    Way::Page => format!("go to \"{}\" (a page of this site)", l.name),
+                },
             }),
     );
+    all.extend(palette(program, hints));
     all.extend(apps.iter().map(|a| Choice { act: Act::Open(a.clone()), text: format!("open the app or site {a}") }));
     all.extend(generic());
 
@@ -344,6 +445,7 @@ mod tests {
         let controls =
             [control("button", "Delete account"), control("menu", "File"), control("textbox", "Ask anything")];
         let list = options(
+            "",
             &controls,
             &["new terminal"],
             &[],
@@ -355,8 +457,19 @@ mod tests {
         assert_eq!(list.last().unwrap().act, Act::Nothing);
         assert_eq!(list[0].act, Act::Press(control("textbox", "Ask anything")));
         assert!(!list.iter().any(|c| c.text.contains("Delete")), "nothing risky unless asked");
-        let list = options(&controls, &["new terminal"], &[], &[], "open a new terminal", "terminal, console");
+        let list = options("", &controls, &["new terminal"], &[], &[], "open a new terminal", "terminal, console");
         assert_eq!(list[0].act, Act::Feature("new terminal"));
+    }
+
+    #[test]
+    fn sums_and_the_command_box() {
+        assert_eq!(sum("do addition of 2 plus 4").as_deref(), Some("2+4="));
+        assert_eq!(sum("twelve divided by three").as_deref(), Some("12/3="));
+        assert_eq!(sum("open the calculator"), None);
+        let list = options("code.exe", &[], &[], &[], &[], "open a new window", "new window  window");
+        assert!(list.iter().any(|c| c.text.contains("\"new window\" from this app's command palette")));
+        let close = [control("button", "Close Calculator"), control("button", "Plus")];
+        assert!(!options("", &close, &[], &[], &[], "two plus two", "add").iter().any(|c| c.text.contains("Close")));
     }
 
     #[test]
@@ -570,7 +683,7 @@ mod eval {
             .collect();
         let words = format!("{said} {hints}").to_lowercase();
         let apps: Vec<String> = APPS.iter().filter(|a| words.contains(*a)).map(|a| a.to_string()).collect();
-        let list = options(&controls, can, &[], &apps, said, &hints);
+        let list = options("", &controls, can, &[], &apps, said, &hints);
         let picked = ask(&picking(window, "", said, &list)).and_then(|r| super::picked(&r, list.len()));
         let text = picked.map_or("no pick".to_string(), |(n, _, _)| list[n - 1].text.clone());
         (
