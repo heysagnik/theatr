@@ -507,7 +507,13 @@ fn parse(reply: &str, items: &[Item]) -> Option<Tool> {
 fn prompt(goal: &Goal, view: &View, history: &[String]) -> String {
     let it = goal.it.as_ref().map(|it| format!("\n\"it\" means: {it}")).unwrap_or_default();
     let done = if history.is_empty() { "nothing".into() } else { history.join("; ") };
-    format!("Goal: {}{it}\nWindow: {}\nControls:\n{}\nDone so far: {done}", goal.text, view.title, listing(&view.items))
+    let advice = flows::find(&goal.text).map(|f| format!("\nUsual way: {}", f.advice())).unwrap_or_default();
+    format!(
+        "Goal: {}{it}{advice}\nWindow: {}\nControls:\n{}\nDone so far: {done}",
+        goal.text,
+        view.title,
+        listing(&view.items)
+    )
 }
 
 pub fn messages(system: &str, user: &str) -> Vec<Value> {
@@ -588,7 +594,6 @@ pub fn run(world: &mut dyn World, model: &dyn Model, goal: &Goal, rehearse: bool
     let mut chosen = goal.chosen.clone();
     let switch = switch_goal(&goal.text);
     let flow = flows::find(&goal.text);
-    let mut looked_lower = false;
     let end = loop {
         if !world.alive() {
             break End::Stopped;
@@ -631,13 +636,10 @@ pub fn run(world: &mut dyn World, model: &dyn Model, goal: &Goal, rehearse: bool
             break End::Failed("that was taking too long, so I stopped".into());
         }
 
-        // A known workflow: what is in the way first, then the next place on the path.
-        let spent = |c: &Control| {
-            tried.iter().any(|(done, on)| *on == screen && matches!(done, Tool::Click(x) | Tool::Dismiss(x) if x == c))
-        };
+        // An offer in the way is turned down before the model is asked anything.
+        let spent = |c: &Control| tried.iter().any(|(done, on)| *on == screen && *done == Tool::Dismiss(c.clone()));
         let offer = flows::in_the_way(&full.items).filter(|c| !spent(c));
-        let along = flow.and_then(|f| f.next(&full.items, spent));
-        if flow.is_some() && along.is_none() && offer.is_none() {
+        if offer.is_none() && flow.is_some_and(|f| !f.in_sight(&full.items)) {
             if let Some(why) = flows::needs_the_person(&full.items, &goal.text) {
                 break End::Failed(why.into());
             }
@@ -654,8 +656,6 @@ pub fn run(world: &mut dyn World, model: &dyn Model, goal: &Goal, rehearse: bool
             Some(Tool::Click(item.control.clone()))
         } else if let Some(offer) = offer {
             Some(Tool::Dismiss(offer))
-        } else if let Some(next) = along {
-            Some(Tool::Click(next))
         } else {
             let user = prompt(goal, &view, &history);
             let spent: Vec<Tool> = tried
@@ -688,20 +688,6 @@ pub fn run(world: &mut dyn World, model: &dyn Model, goal: &Goal, rehearse: bool
                 } else {
                     last_failure
                 });
-            }
-            // A person would look further down before giving up.
-            Tool::GiveUp if flow.is_some() && !looked_lower => {
-                note("looking lower");
-                looked_lower = true;
-                if rehearse {
-                    break End::Unchecked("would scroll down".into());
-                }
-                if let Err(why) = world.scroll(false) {
-                    break End::Failed(why.into());
-                }
-                steps += 1;
-                world.settle();
-                continue;
             }
             Tool::GiveUp => {
                 note("gave up");

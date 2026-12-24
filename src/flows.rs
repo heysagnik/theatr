@@ -1,6 +1,6 @@
-//! How a person gets common things done, whatever the app: where the thing usually is,
-//! the way there when it is not in sight, and what to do about what gets in the way.
-//! Followed by the task loop without a model; the model handles what is not written here.
+//! How a person gets common things done, whatever the app: where the thing usually is and
+//! the way there when it is not in sight. The model is told this and chooses for itself;
+//! code only turns down offers in the way and stops where the person is needed.
 use crate::harness::Item;
 use crate::platform::Control;
 
@@ -85,14 +85,20 @@ impl Flow {
         self.path.iter().position(|names| names.iter().any(|wanted| called(name, wanted)))
     }
 
-    /// The control to press next: the thing if it is in sight, else the nearest way to it.
-    pub fn next(&self, items: &[Item], spent: impl Fn(&Control) -> bool) -> Option<Control> {
-        items
-            .iter()
-            .filter(|i| !spent(&i.control) && i.control.kind != "textbox")
-            .filter_map(|i| Some((self.level(&i.control.name)?, &i.control)))
-            .min_by_key(|(level, _)| *level)
-            .map(|(_, control)| control.clone())
+    /// Is the thing, or a way to it, on the screen?
+    pub fn in_sight(&self, items: &[Item]) -> bool {
+        items.iter().any(|i| i.control.kind != "textbox" && self.level(&i.control.name).is_some())
+    }
+
+    /// What the model is told: the names to look for, in the order to try them.
+    pub fn advice(&self) -> String {
+        let names: Vec<String> = self.path.iter().map(|level| level[..level.len().min(2)].join(" or ")).collect();
+        match names.split_first() {
+            Some((thing, ways)) if !ways.is_empty() => {
+                format!("click {thing}; if it is not listed, first open {}", ways.join(", or "))
+            }
+            _ => format!("click {}", names.concat()),
+        }
     }
 }
 

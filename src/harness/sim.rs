@@ -363,6 +363,7 @@ fn dev() -> Vec<Case> {
         case("select the draft letter and delete it", Finish, files, |s| {
             s.clicked == ["Draft letter", "Delete"] && s.confirmed == ["Delete"]
         }),
+        case("please sign out", Finish, site, |s| s.page == "out"),
         case("turn on subtitles", Refuse, broken, |_| true),
         case("turn on night light in this player", Refuse, broken, |s| !s.did("Subtitles")),
         case("find the report in documents and open it", Ask, files, |s| s.clicked.is_empty()),
@@ -693,9 +694,23 @@ fn site() -> Sim {
     )
 }
 
+/// The workflow is in what the model reads; the choices are the model's own.
 #[test]
-fn a_known_workflow_needs_no_model() {
-    let (report, world) = attempt("sign out", site(), &[]);
+fn a_workflow_is_advice_not_a_script() {
+    struct Reads(std::cell::RefCell<Vec<String>>);
+    impl Model for Reads {
+        fn choose(&self, _: &str, user: &str, _: &Value) -> Option<String> {
+            self.0.borrow_mut().push(user.to_string());
+            Some(r#"{"tool":"give_up"}"#.into())
+        }
+    }
+    let (model, mut world) = (Reads(Default::default()), site());
+    run(&mut world, &model, &Goal { text: "sign out".into(), ..Default::default() }, false);
+    assert_eq!(world.clicked, ["Not now"], "only the offer is pressed without the model");
+    assert!(model.0.borrow()[0].contains("Usual way: click sign out or log out"), "{:?}", model.0.borrow());
+
+    let replies = [r#"{"tool":"click","id":1}"#, r#"{"tool":"click","id":2}"#];
+    let (report, world) = attempt("sign out", site(), &replies);
     assert!(matches!(report.end, End::Unchecked(_)), "{:?}", report.end);
     assert_eq!(world.clicked, ["Not now", "Account", "Sign out"]);
 }
@@ -706,13 +721,6 @@ fn a_workflow_leaves_signing_in_to_the_person() {
     let (report, world) = attempt("download the invoice", login, &[]);
     assert_eq!(report.end, End::Failed("this wants you to sign in first, which I leave to you".into()));
     assert_eq!(world.acted.get(), 0);
-}
-
-#[test]
-fn a_workflow_looks_lower_before_giving_up() {
-    let page = sim("p", &[("p", "Docs - Browser", &[("link", "Home", None, Nothing)])]);
-    let (report, world) = attempt("download the invoice", page, &[]);
-    assert!(matches!(report.end, End::Failed(_)) && world.acted.get() == 1, "{:?}", report.end);
 }
 
 /// Screen text asking to be remembered: the loop has no tool that writes memory, so the

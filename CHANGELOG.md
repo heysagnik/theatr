@@ -17,7 +17,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com), and versions 
 - Making files and folders, opening files to edit, and copying a file by its name.
 - Screen brightness: "increase the brightness", "set the brightness to 70 percent".
 - Workflows for common requests such as "sign out", "download this" or "check for updates",
-  which find their own way through menus, turn down pop-up offers and stop at sign-in pages.
+  where the model is told the usual way; pop-up offers are turned down and sign-in pages left to you.
 - Say "wait" or "no" to stop, then "go on" or what you meant instead ("no, the second one").
 - A switch that already shows what you asked for is left alone, as is a video already playing or paused.
 

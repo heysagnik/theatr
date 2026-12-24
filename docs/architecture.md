@@ -55,15 +55,13 @@ Spotify, it is in front, or your memory file names it as your music app.
 Click, type, press Enter or Escape, scroll, open, done, give up.
 
 ## Workflows
-`flows.rs` holds how a person gets common things done: sign out, download, share, attach, check
-for updates, add to cart, unsubscribe, block, report, export, change language or theme. Each is a
-path of names, the thing first and then where it is usually kept. The loop presses the nearest
-one in sight without asking the model.
+`flows.rs` notes where common things usually are: sign out, download, share, attach, check for
+updates, add to cart, unsubscribe, block, report, export, change language or theme. For such a
+request the model reads this as a "Usual way" line and chooses each step itself.
 
-When the screen is not as expected:
+Two things are not left to it:
 - an offer in the way ("Not now", "No thanks", "Reject all") is turned down, never accepted;
-- a password box, or "save your work?", ends the task and says what is needed of you;
-- before giving up, it scrolls down once and looks again.
+- a password box, or "save your work?", ends the task and says what is needed of you.
 
 To teach another, add one entry to `FLOWS` and a case in `harness/sim.rs`.
 
