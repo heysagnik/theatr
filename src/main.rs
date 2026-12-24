@@ -12,6 +12,7 @@ mod config;
 mod cursor;
 mod desktop;
 mod dictation;
+mod digest;
 mod download;
 mod drive;
 mod e2e;

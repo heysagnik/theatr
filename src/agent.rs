@@ -800,15 +800,20 @@ impl Agent {
         if !self.current(version) {
             return Some(Chosen::Asked);
         }
-        // Nothing here fits. A person would look through the menus, once.
+        // Nothing here fits, or the pick is a guess. A person would look through the menus,
+        // once; words that were not clearly a request are let go.
         let asked = sure || route::worth_asking(words);
-        let lost = match pick.act {
-            choose::Act::Nothing => asked,
-            _ => sure_of_it < 0.7 && !choose::related(&pick.text, &format!("{words} {hints}")),
-        };
+        let guess = !choose::trusted(sure_of_it, words, &pick.text, asked);
+        let lost = asked && (guess || pick.act == choose::Act::Nothing);
+        let two = second.is_some_and(|other| {
+            matches!((&pick.act, &options[other - 1].act), (choose::Act::Press(_), choose::Act::Press(_)))
+        });
         let menus = !desktop::is_browser(&program) && !shortcuts::explored(&program) && !tree.menu_bar().is_empty();
         if lost && menus && !self.dictating.load(Ordering::SeqCst) {
             return Some(Chosen::Steps(vec![Step::Explore(Some(words.into()))]));
+        }
+        if guess && !(asked && two && sure_of_it < 0.5) {
+            return (!sure).then_some(Chosen::Talk);
         }
         // Two controls the model could not tell apart: the person says which.
         if let (true, Some(other), choose::Act::Press(first)) = (sure_of_it < 0.5, second, &pick.act) {
@@ -1087,9 +1092,14 @@ impl Agent {
             if *step == NEW_TAB && opens_itself && self.options.anywhere {
                 continue; // these come in a tab of their own
             }
-            if let (Some(Step::SearchSite { query, .. }), Step::Item { .. }, false) =
-                (i.checked_sub(1).map(|p| &steps[p]), step, self.options.dry_run)
-            {
+            let results = match i.checked_sub(1).map(|p| &steps[p]) {
+                // The news site's front page has no words of ours in its title.
+                Some(Step::SearchSite { site, query }) if query.is_empty() => Some(site),
+                Some(Step::SearchSite { query, .. }) => Some(query),
+                Some(Step::SearchWeb(query)) if matches!(step, Step::Digest(_)) => Some(query),
+                _ => None,
+            };
+            if let (Some(query), Step::Item { .. } | Step::Digest(_), false) = (results, step, self.options.dry_run) {
                 self.results_shown(query, alive)?;
             }
             if !alive() {
@@ -1291,6 +1301,10 @@ impl Agent {
                 }
             }
             Step::Assist(task) => return self.assist(task, alive, screen),
+            Step::Digest(wanted) => {
+                self.digest(front()?, wanted, patience, alive, screen)?;
+                return Ok(None);
+            }
             Step::Ask(question) => {
                 let window = front()?;
                 let vision = self.vision.as_ref().ok_or("looking at the screen is turned off")?;
@@ -2357,6 +2371,8 @@ fn doing(step: &Step) -> String {
         Step::Split(_) => "Splitting the screen".into(),
         Step::Feature { what, .. } => format!("Going to {what}"),
         Step::Explore(_) => "Looking through the menus".into(),
+        Step::Digest(crate::digest::Wanted::Unread) => "Looking for what is unread".into(),
+        Step::Digest(_) => "Reading it".into(),
         Step::Menu { menu, item } => format!("Choosing {item} from {menu}"),
         Step::Visit { name, .. } => format!("Going to {name}"),
         Step::Create { ending, .. } => if ending.is_empty() { "Making a folder" } else { "Making a file" }.into(),

@@ -119,13 +119,22 @@ fn generic() -> Vec<Choice> {
         Choice { act: Act::Do(vec![Step::Media(Media::Play)]), text: say("media: play or resume what is playing") },
         Choice { act: Act::Do(vec![Step::Media(Media::Pause)]), text: say("media: pause what is playing") },
         Choice { act: Act::Do(vec![Step::Media(Media::Next)]), text: say("media: next track") },
+        Choice {
+            act: Act::Do(vec![Step::Digest(crate::digest::Wanted::Summary)]),
+            text: say("read: sum up what this page, mail or document says"),
+        },
     ]
 }
 
-/// Whether a choice has any word in common with what was said or meant.
-pub fn related(text: &str, said: &str) -> bool {
+/// Is a pick good enough to act on? Either the model is sure, or everything that was said
+/// is in it ("open terminal", "new terminal"). `asked`: the words are clearly a request;
+/// others, half a sentence or talk, need more. Doing nothing is better than the wrong thing.
+pub fn trusted(sure: f32, said: &str, text: &str, asked: bool) -> bool {
     let have: Vec<String> = words(text).iter().map(|w| stem(w)).collect();
-    words(said).iter().filter(|w| !LOOSE.contains(&w.as_str())).any(|w| have.contains(&stem(w)))
+    let said: Vec<String> =
+        words(said).into_iter().filter(|w| !LOOSE.contains(&w.as_str())).map(|w| stem(&w)).collect();
+    let named = !said.is_empty() && said.iter().all(|w| have.contains(w));
+    named || sure >= if asked { 0.6 } else { 0.8 }
 }
 
 /// What can be done now, the likeliest first, at most `SHOWN` and then "nothing".
@@ -473,6 +482,15 @@ mod tests {
     }
 
     #[test]
+    fn a_guess_is_not_acted_on() {
+        assert!(trusted(0.2, "open terminal", "new terminal (a feature of this app)", true));
+        assert!(trusted(0.75, "turn on preview", "press the button \"Open Preview\"", true));
+        assert!(!trusted(0.31, "also,", "debugger (a feature of this app)", false));
+        assert!(!trusted(0.48, "on right now", "debugger (a feature of this app)", false));
+        assert!(!trusted(0.36, "reduce the height of the terminal", "press the button \"Focus Terminal\"", true));
+    }
+
+    #[test]
     fn talk_and_picks_are_read() {
         assert_eq!(named("talk"), None);
         assert_eq!(named("bluetooth, devices").as_deref(), Some("bluetooth  devices"));
@@ -686,6 +704,9 @@ mod eval {
         let list = options("", &controls, can, &[], &apps, said, &hints);
         let picked = ask(&picking(window, "", said, &list)).and_then(|r| super::picked(&r, list.len()));
         let text = picked.map_or("no pick".to_string(), |(n, _, _)| list[n - 1].text.clone());
+        let sure = picked.map_or(0.0, |(_, sure, _)| sure);
+        let held = !text.starts_with("nothing") && !trusted(sure, said, &text, crate::route::worth_asking(said));
+        let text = if held { format!("(left alone, {sure:.2}) {text}") } else { format!("({sure:.2}) {text}") };
         (
             text.to_lowercase().contains(&right.to_lowercase()),
             format!("{text}   [names: {}]", hints.trim()),
@@ -697,15 +718,29 @@ mod eval {
     #[ignore]
     fn model() {
         for (name, cases) in [("tuned", TUNED), ("held_out", HELD_OUT)] {
-            let (mut won, mut times) = (0, Vec::new());
+            let (mut won, mut left, mut times) = (0, 0, Vec::new());
             for case in cases {
                 let (ok, got, ms) = run(case);
                 won += usize::from(ok);
                 times.push(ms);
-                println!("{} {:?} -> {got}", if ok { "pass" } else { "FAIL" }, case.3);
+                let held = got.starts_with("(left alone");
+                left += usize::from(held);
+                won -= usize::from(ok && held && case.4 != "nothing");
+                let mark = if held {
+                    "held"
+                } else if ok {
+                    "pass"
+                } else {
+                    "FAIL"
+                };
+                println!("{mark} {:?} -> {got}", case.3);
             }
             times.sort();
-            println!("== {name}: {won}/{} right, median {} ms\n", cases.len(), times[times.len() / 2]);
+            println!(
+                "== {name}: {won}/{} right, {left} left alone, median {} ms\n",
+                cases.len(),
+                times[times.len() / 2]
+            );
         }
     }
 }

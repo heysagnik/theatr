@@ -333,6 +333,8 @@ pub fn search_site(site: &str, query: &str) -> Result<(), &'static str> {
         "reddit" => format!("https://www.reddit.com/search/?q={q}"),
         "maps" | "google maps" => format!("https://www.google.com/maps/search/{q}"),
         "gmail" => format!("https://mail.google.com/mail/u/0/#search/{q}"),
+        "news" if q.is_empty() => "https://news.google.com/home".into(),
+        "news" => format!("https://news.google.com/search?q={q}"),
         "drive" | "google drive" => format!("https://drive.google.com/drive/search?q={q}"),
         "images" | "google images" => format!("https://www.google.com/search?tbm=isch&q={q}"),
         "netflix" => format!("https://www.netflix.com/search?q={q}"),
@@ -1609,6 +1611,43 @@ fn main_of(screen: &platform::Screen, page: &IUIAutomationElement) -> Option<IUI
             .and_then(|c| page.FindFirst(TreeScope_Descendants, &c))
             .ok()
     }
+}
+
+/// The text of what a window shows: the main part of its page, or the words of its
+/// controls. Waits until there is enough of it and it stops growing.
+pub fn text_of(
+    screen: &platform::Screen,
+    window: platform::Window,
+    patience: Duration,
+    alive: &dyn Fn() -> bool,
+) -> Option<String> {
+    let read = || {
+        let page = page_of(screen, window).and_then(|(page, _)| {
+            let text = unsafe {
+                page.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                    .and_then(|p| {
+                        let main = main_of(screen, &page).and_then(|m| p.RangeFromChild(&m).ok());
+                        main.map_or_else(|| p.DocumentRange(), Ok)?.GetText(60_000)
+                    })
+                    .ok()?
+            };
+            Some(text.to_string())
+        });
+        let enough = |t: &String| t.trim().chars().count() >= crate::digest::ENOUGH;
+        page.filter(enough).or_else(|| Some(crate::digest::words_of(&screen.tree(window).ok()?)).filter(enough))
+    };
+    let start = Instant::now();
+    let mut last = read();
+    while alive() && start.elapsed() < patience {
+        std::thread::sleep(Duration::from_millis(400));
+        let now = read();
+        let still = now.is_some() && now.as_ref().map(String::len) == last.as_ref().map(String::len);
+        last = now;
+        if still {
+            break;
+        }
+    }
+    last
 }
 
 /// Selects the text of the open mail, so that copying takes it and nothing around it.

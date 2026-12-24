@@ -158,6 +158,8 @@ pub enum Step {
     CloseThis,
     /// Writing, research, timers, notes and the like.
     Assist(crate::assistant::Task),
+    /// Reads the text of what is in front, to sum it up or answer from it.
+    Digest(crate::digest::Wanted),
     /// A question about what is in front, answered from a picture of it.
     Ask(String),
     /// A Spotify playlist, by place or by name.
@@ -669,6 +671,8 @@ pub(crate) fn tokens(words: &str) -> Vec<Token> {
 
 /// Words that can begin a command.
 const VERBS: &[&str] = &[
+    "summarize",
+    "summarise",
     "open",
     "launch",
     "start",
@@ -963,6 +967,9 @@ fn clause(words: &str, tokens: &[Token]) -> Vec<Step> {
     let rest = &tokens[skipped..];
     let whole = &words[tokens[0].start..tokens[tokens.len() - 1].end];
     let mark = if words[tokens[tokens.len() - 1].end..].starts_with('?') { "?" } else { "" };
+    if let Some(steps) = unread_mails(said).map(|s| vec![s]).or_else(|| crate::digest::parse(said)) {
+        return steps;
+    }
     if let Some(topic) = crate::assistant::research_topic(whole) {
         return vec![Step::SearchWeb(topic)];
     }
@@ -1076,7 +1083,7 @@ fn mail(said: &[&str]) -> Option<Step> {
         .iter()
         .filter_map(|w| match *w {
             "starred" | "started" | "starter" | "stardom" | "start" => Some("starred"),
-            "unread" => Some("unread"),
+            "unread" | "hundred" => Some("unread"),
             _ => None,
         })
         .collect();
@@ -1087,6 +1094,36 @@ fn mail(said: &[&str]) -> Option<Step> {
     }
     // "Open mail" and "open gmail" open the app.
     (n.is_some() || !about.is_empty()).then(|| Step::Mail { n: n.unwrap_or(1), about: about.join(" ") })
+}
+
+/// "Open my unread mails": all of them, found by the mail site's own search.
+fn unread_mails(said: &[&str]) -> Option<Step> {
+    let mails = ["mails", "emails", "e-mails"];
+    let one = ["mail", "email", "e-mail", "gmail"];
+    let asks = ["open", "show", "check", "see", "read", "find", "list", "get", "what", "what's", "which", "are", "any"];
+    if !asks.contains(said.first()?) {
+        return None;
+    }
+    let (at, many) = said.iter().enumerate().find_map(|(i, w)| {
+        let (many, one) = (mails.contains(w), one.contains(w));
+        (many || one).then_some((i, many))
+    })?;
+    // "Unread" is often heard as "hundred".
+    let kind = said[..at].iter().find_map(|w| match *w {
+        "unread" | "hundred" => Some("is:unread"),
+        "starred" if many => Some("is:starred"),
+        "important" if many => Some("is:important"),
+        _ => None,
+    })?;
+    // One mail, or a counted one, is opened from the list.
+    let counted =
+        said[..at].iter().any(|w| ["first", "second", "third", "latest", "newest", "top", "last"].contains(w));
+    let around = ["the", "my", "me", "all", "of", "is", "are", "there", "any", "do", "i", "have", "a", "new"];
+    let known =
+        |w: &&str| asks.contains(w) || around.contains(w) || ["unread", "hundred", "starred", "important"].contains(w);
+    let ends = matches!(&said[at + 1..], [] | ["in", "gmail"] | ["in", "my", "gmail" | "inbox"] | ["i", "have"]);
+    ((many || said[0] != "open") && !counted && ends && said[..at].iter().all(known))
+        .then(|| Step::SearchSite { site: "gmail".into(), query: kind.into() })
 }
 
 /// "Copy the full mail", and where to put it if that is said too.
