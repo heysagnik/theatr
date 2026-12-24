@@ -124,6 +124,35 @@ impl Drop for Server {
     }
 }
 
+const SPEECH: u16 = 8090;
+const COMMANDS: u16 = 8091;
+
+/// Both models let go of their memory when nothing is asked of them for a while. Called as
+/// the microphone opens, so that they are back before the first words are over.
+pub fn wake() {
+    let silence = || spoken(&[0.0; 4800]);
+    let one = json!({"prompt": "ok", "n_predict": 0, "cache_prompt": false, "id_slot": HEAT});
+    let calls = [
+        (SPEECH, "/v1/audio/transcriptions", "multipart/form-data; boundary=B", silence()),
+        (COMMANDS, "/completion", "application/json", one.to_string().into_bytes()),
+    ];
+    for (port, path, kind, body) in calls {
+        std::thread::spawn(move || {
+            let _ = ureq::post(format!("http://127.0.0.1:{port}{path}")).header("Content-Type", kind).send(&body[..]);
+        });
+    }
+}
+
+/// Sound as the transcription endpoint takes it.
+fn spoken(audio: &[f32]) -> Vec<u8> {
+    let mut body = b"--B\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n\
+--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+        .to_vec();
+    body.extend(crate::audio::wav(audio));
+    body.extend(b"\r\n--B--\r\n");
+    body
+}
+
 /// Cohere Transcribe through the transcription endpoint.
 pub struct Speech(Server);
 
@@ -132,21 +161,18 @@ impl Speech {
         let dir = config::models().join("stt").join("cohere");
         let mmproj = dir.join("mmproj-cohere-transcribe-2.0-nano-Q8_0.gguf");
         let mmproj = mmproj.to_string_lossy();
+        let sleep = sleep_after().to_string();
         let mut extra = vec!["--mmproj", &mmproj, "-c", "512", "-ngl", if gpu { "99" } else { "0" }];
+        extra.extend(["--sleep-idle-seconds", &sleep]);
         if !gpu {
             extra.extend(["--device", "none", "--no-mmproj-offload"]);
         }
-        Server::start("speech", 8090, &dir.join("cohere-transcribe-2.0-nano-Q8_0.gguf"), &extra).map(Speech)
+        Server::start("speech", SPEECH, &dir.join("cohere-transcribe-2.0-nano-Q8_0.gguf"), &extra).map(Speech)
     }
 
     /// 16 kHz mono in, text out.
     pub fn transcribe(&self, audio: &[f32]) -> Result<String> {
-        let mut body = b"--B\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n\
---B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
-            .to_vec();
-        body.extend(crate::audio::wav(audio));
-        body.extend(b"\r\n--B--\r\n");
-        let reply = self.0.post("/v1/audio/transcriptions", "multipart/form-data; boundary=B", &body)?;
+        let reply = self.0.post("/v1/audio/transcriptions", "multipart/form-data; boundary=B", &spoken(audio))?;
         Ok(reply["text"].as_str().unwrap_or("").trim().to_string())
     }
 }
@@ -183,7 +209,7 @@ impl Brain {
         let mmproj = dir.join("mmproj.gguf");
         let mmproj = mmproj.to_string_lossy();
         let sleep = sleep_after().to_string();
-        let port = 8091;
+        let port = COMMANDS;
         #[cfg(test)]
         let port = if crate::fence::on() { 8098 } else { port }; // the app keeps 8091
         let server = Server::start(
@@ -198,6 +224,9 @@ impl Brain {
                 "-c",
                 "8192",
                 "-kvu",
+                // The model is on the GPU: do not keep the file in memory as well.
+                "--load-mode",
+                "none",
                 "-ngl",
                 "99",
                 "-b",

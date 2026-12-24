@@ -98,6 +98,7 @@ impl Mic {
         loop {
             if self.wanted() && stream.is_none() {
                 self.opened.fetch_add(1, Ordering::SeqCst);
+                crate::models::wake();
                 let _ = send.send(Vec::new());
                 let (mic, blocks) = (self.clone(), send.clone());
                 let started = audio::microphone(move |block| {

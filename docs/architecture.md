@@ -86,7 +86,8 @@ nothing off. Pointer in the top left corner or Ctrl+Alt+Q stops everything.
 
 ## The model
 Two `llama-server` processes on this computer: speech on the CPU, LFM3-VL-2B (4-bit) for
-everything else. Slots keep prompts cached apart: 0 reading pictures' text, 1 naming,
+everything else. After five idle minutes both let go of their memory; opening the microphone
+wakes them. Slots keep prompts cached apart: 0 reading pictures' text, 1 naming,
 2 choosing, tasks, writing and pictures, 3 warming.
 
 It chooses and does not write plans, because that is what a model this small does well:

@@ -286,11 +286,12 @@ pub fn options(
     all.extend(apps.iter().map(|a| Choice { act: Act::Open(a.clone()), text: format!("open the app or site {a}") }));
     all.extend(generic());
 
-    ranked(all, said, hints)
+    ranked(all, said, hints, false)
 }
 
-/// The likeliest first, at most `SHOWN`, and then "nothing".
-fn ranked(all: Vec<Choice>, said: &str, hints: &str) -> Vec<Choice> {
+/// The likeliest first, at most `SHOWN`, and then "nothing". `finding`: something named is
+/// looked for among many controls, so its own name counts for more.
+fn ranked(all: Vec<Choice>, said: &str, hints: &str, finding: bool) -> Vec<Choice> {
     let wanted: Vec<String> = words(&format!("{said} {hints}"))
         .into_iter()
         .filter(|w| !LOOSE.contains(&w.as_str()))
@@ -312,7 +313,14 @@ fn ranked(all: Vec<Choice>, said: &str, hints: &str) -> Vec<Choice> {
             let label = words(&c.name);
             label.iter().any(|w| !LOOSE.contains(&w.as_str())) && label.iter().all(|w| spoken.contains(&stem(w)))
         });
-        f32::from(u8::from(full)) + worth.iter().filter(|(w, _)| have[i].contains(w)).map(|(_, n)| n).sum::<f32>()
+        // How many words it shares; among equals, how telling they are.
+        let shared = wanted.iter().filter(|w| have[i].contains(w)).count() as f32;
+        let telling: f32 = worth.iter().filter(|(w, _)| have[i].contains(w)).map(|(_, n)| n).sum();
+        if finding {
+            shared + telling / 10.0 + if full { 2.0 } else { 0.0 }
+        } else {
+            shared
+        }
     };
     let mut ranked: Vec<(f32, usize)> = (0..all.len()).map(|i| (score(i), i)).collect();
     // Higher scores first; among equals, the order above.
@@ -326,7 +334,7 @@ fn ranked(all: Vec<Choice>, said: &str, hints: &str) -> Vec<Choice> {
 pub fn on_screen(controls: &[Control], said: &str, hints: &str) -> Vec<Choice> {
     let mut all = pressable(controls, said);
     all.extend(generic().into_iter().take(2));
-    ranked(all, said, hints)
+    ranked(all, said, hints, true)
 }
 
 // ------------------------------------------------------------------ what it is called
