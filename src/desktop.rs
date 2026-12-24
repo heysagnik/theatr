@@ -1466,14 +1466,23 @@ pub fn open_mail(
     about: &str,
     alive: &dyn Fn() -> bool,
 ) -> Result<String, &'static str> {
-    let (page, at) = page_of(screen, window).ok_or("I could not read the window")?;
-    let kinds = [UIA_DataItemControlTypeId, UIA_ListItemControlTypeId];
-    let (elements, seen): (Vec<_>, Vec<_>) = read_all(screen, &page, &kinds).into_iter().unzip();
     let wanted: Vec<String> = about.to_lowercase().split_whitespace().map(str::to_string).collect();
-    let found = mails(&seen, at.rect);
-    if found.is_empty() {
-        return Err("I see no list of mail here");
-    }
+    // A mailbox just asked for takes a few seconds to show its list.
+    let start = Instant::now();
+    let (elements, found) = loop {
+        if let Some((page, at)) = page_of(screen, window) {
+            let kinds = [UIA_DataItemControlTypeId, UIA_ListItemControlTypeId];
+            let (elements, seen): (Vec<_>, Vec<_>) = read_all(screen, &page, &kinds).into_iter().unzip();
+            let found = mails(&seen, at.rect);
+            if !found.is_empty() {
+                break (elements, found);
+            }
+        }
+        if start.elapsed() > Duration::from_secs(8) || !alive() {
+            return Err("I see no list of mail here");
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    };
     let (i, name) = found
         .into_iter()
         .filter(|(_, name)| {
@@ -1484,6 +1493,29 @@ pub fn open_mail(
         .ok_or("I do not see that mail in the list")?;
     press(screen, window, &elements[i], alive)?;
     Ok(name.chars().take(60).collect())
+}
+
+/// The part of the page that holds what it is about.
+fn main_of(screen: &platform::Screen, page: &IUIAutomationElement) -> Option<IUIAutomationElement> {
+    unsafe {
+        screen
+            .uia()
+            .CreatePropertyCondition(UIA_LandmarkTypePropertyId, &UIA_MainLandmarkTypeId.0.into())
+            .and_then(|c| page.FindFirst(TreeScope_Descendants, &c))
+            .ok()
+    }
+}
+
+/// Selects the text of the open mail, so that copying takes it and nothing around it.
+pub fn select_mail(screen: &platform::Screen, window: platform::Window) -> Result<(), &'static str> {
+    let (page, _) = page_of(screen, window).ok_or("I could not read the window")?;
+    let main = main_of(screen, &page).ok_or("I could not find the mail on this page")?;
+    bring_front(window);
+    unsafe {
+        page.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            .and_then(|text| text.RangeFromChild(&main)?.Select())
+    }
+    .map_err(|_| "I could not select the text of the mail")
 }
 
 /// The mute button wanted, among these names: a video's, or with `tab` the browser's.

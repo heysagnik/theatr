@@ -19,7 +19,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com), and versions 
 - Workflows for common requests such as "sign out", "download this" or "check for updates",
   where the model is told the usual way; pop-up offers are turned down and sign-in pages left to you.
 - "Open the first mail" and "open the mail from Sam" pick the row in the mail list.
-- When something is not in sight, the task loop looks through menus for it instead of giving up.
+- "Copy the full mail" selects the open mail's text and copies it.
 - Unmuting reels and short videos, and "copy everything to Notepad".
 - Say "wait" or "no" to stop, then "go on" or what you meant instead ("no, the second one").
 - A switch that already shows what you asked for is left alone, as is a video already playing or paused.

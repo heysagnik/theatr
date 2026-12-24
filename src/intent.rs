@@ -226,6 +226,8 @@ pub enum Step {
         n: usize,
         about: String,
     },
+    /// Selects all the text of the mail that is open, ready to be copied.
+    SelectMail,
     /// Words for whoever is in the open chat, sent only if `send`.
     Message {
         text: String,
@@ -1007,7 +1009,7 @@ fn clause(words: &str, tokens: &[Token]) -> Vec<Step> {
     if let Some(step) = mail(said) {
         return vec![step];
     }
-    if let Some(steps) = copy_into(said) {
+    if let Some(steps) = copy_mail(said).or_else(|| copy_into(said)) {
         return steps;
     }
     if let Some(step) = crate::know::part_of_app(said) {
@@ -1049,7 +1051,15 @@ fn mail(said: &[&str]) -> Option<Step> {
         "fifth" | "5th" => Some(5),
         _ => None,
     });
-    let mut about: Vec<&str> = before.iter().copied().filter(|w| ["starred", "unread"].contains(w)).collect();
+    // "Starred" is often heard as something near it.
+    let mut about: Vec<&str> = before
+        .iter()
+        .filter_map(|w| match *w {
+            "starred" | "started" | "starter" | "stardom" | "start" => Some("starred"),
+            "unread" => Some("unread"),
+            _ => None,
+        })
+        .collect();
     match after {
         [] => {}
         ["from" | "by" | "about", who @ ..] | ["sent", "from" | "by", who @ ..] if !who.is_empty() => about.extend(who),
@@ -1057,6 +1067,29 @@ fn mail(said: &[&str]) -> Option<Step> {
     }
     // "Open mail" and "open gmail" open the app.
     (n.is_some() || !about.is_empty()).then(|| Step::Mail { n: n.unwrap_or(1), about: about.join(" ") })
+}
+
+/// "Copy the full mail", and where to put it if that is said too.
+fn copy_mail(said: &[&str]) -> Option<Vec<Step>> {
+    let ["copy", rest @ ..] = said else { return None };
+    let at = rest.iter().position(|w| ["mail", "email", "e-mail"].contains(w))?;
+    let around = ["the", "this", "that", "my", "full", "whole", "entire", "complete", "content", "text", "of"];
+    if !rest[..at].iter().all(|w| around.contains(w)) {
+        return None;
+    }
+    let mut steps = vec![Step::SelectMail, Step::Keys("copy", &[CTRL, 0x43])];
+    match &rest[at + 1..] {
+        [] | ["content" | "text"] => {}
+        ["to" | "into", app @ ..] | ["and", "paste", "it" | "that", "in" | "into", app @ ..] => {
+            let app: Vec<&str> = app.iter().copied().filter(|w| *w != "the").collect();
+            if app.is_empty() || app.len() > 3 {
+                return None;
+            }
+            steps.extend([Step::Open(app.join(" ")), Step::Keys("paste", &[CTRL, 0x56])]);
+        }
+        _ => return None,
+    }
+    Some(steps)
 }
 
 /// "Copy everything to Notepad": taken from the window in front and put in the other.
@@ -3602,6 +3635,17 @@ mod said_in_use {
             assert_eq!(parse(said), Some(vec![step]), "{said}");
         }
         assert_eq!(parse("open mail"), Some(vec![Step::Open("mail".into())]));
+        assert_eq!(parse("Open starter mail."), Some(vec![mail(1, "starred")]));
+    }
+
+    #[test]
+    fn a_mail_is_copied_whole() {
+        for said in ["copy the full mail", "Copy this email.", "copy the whole mail content"] {
+            let steps = parse(said).unwrap();
+            assert_eq!(steps[0], Step::SelectMail, "{said}");
+            assert_eq!(steps.len(), 2, "{said}");
+        }
+        assert_eq!(parse("copy the full mail to notepad").unwrap().len(), 4);
     }
 
     #[test]
