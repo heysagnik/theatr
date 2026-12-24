@@ -13,6 +13,9 @@ pub enum Volume {
 pub enum Media {
     Play,
     Pause,
+    /// "the music": not the video that also plays.
+    PauseMusic,
+    PauseSpotify,
     Next,
     Previous,
 }
@@ -146,6 +149,13 @@ pub enum Step {
     },
     /// The tab showing a site, never the whole window.
     CloseSite(String),
+    /// A tab by its place: 1 is the first, -1 the last, 0 the one named "New tab".
+    Tab {
+        at: i32,
+        close: bool,
+    },
+    /// "close this": the tab in front, or a window that has no tabs.
+    CloseThis,
     /// Writing, research, timers, notes and the like.
     Assist(crate::assistant::Task),
     /// A question about what is in front, answered from a picture of it.
@@ -287,6 +297,33 @@ pub fn unnamed(words: &str) -> &str {
     }
 }
 
+/// "No", "don't close it", "no, stop": calls off what is about to happen, and asks for
+/// nothing else.
+pub fn refuses(words: &str) -> bool {
+    let line = words.to_lowercase().replace(['\'', '’'], "").replace("do not", "dont");
+    let all: Vec<&str> = line
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty() && !FILLER.contains(w) && !["hey", "okay", "ok"].contains(w))
+        .collect();
+    const NO: &[&str] = &["no", "nope", "dont", "stop", "cancel", "wait"];
+    const REST: &[&str] = &["it", "that", "this", "them", "do", "close", "closing", "not", "now", "all", "i", "said"];
+    if !all.iter().any(|w| NO.contains(w)) {
+        return false;
+    }
+    if all.iter().all(|w| NO.contains(w) || REST.contains(w)) {
+        // "No, close it", "close all, no wait".
+        let last_no = all.iter().rposition(|w| NO.contains(w)).unwrap_or(0);
+        return !all[last_no + 1..].contains(&"close") || all[last_no] == "dont";
+    }
+    let start = all.iter().take_while(|w| ["no", "nope", "wait", "stop"].contains(w)).count();
+    match &all[start..] {
+        ["dont", "close" | "open" | "click" | "play" | "delete" | "send" | "press" | "do" | "touch", rest @ ..] => {
+            rest.len() <= 5 && !rest.iter().any(|w| VERBS.contains(w) && !NO.contains(w))
+        }
+        _ => false,
+    }
+}
+
 fn words_only(text: &str) -> Vec<&str> {
     text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !FILLER.contains(w)).collect()
 }
@@ -400,7 +437,12 @@ pub fn follow_up(words: &str, last: &[Step]) -> Option<Vec<Step>> {
     };
     // Just paused it: "play the music" means that, not something new on Spotify.
     let resume = ["play music", "play the music", "play the song", "start the music", "play it", "play"];
-    if last.contains(&Step::Media(Media::Pause)) && resume.contains(&said.as_str()) {
+    if last.contains(&Step::Media(Media::PauseSpotify)) && resume.contains(&said.as_str()) {
+        return Some(vec![Step::PlayMusic(None)]);
+    }
+    if (last.contains(&Step::Media(Media::Pause)) || last.contains(&Step::Media(Media::PauseMusic)))
+        && resume.contains(&said.as_str())
+    {
         return Some(vec![Step::Media(Media::Play)]);
     }
     let step = last.last()?;
@@ -900,7 +942,7 @@ fn clause(words: &str, tokens: &[Token]) -> Vec<Step> {
     if let Some(steps) = command(said) {
         return steps;
     }
-    if let Some(step) = crate::know::command(said) {
+    if let Some(step) = crate::know::command(said).or_else(|| close_named(said)) {
         return vec![step];
     }
     let bare =
@@ -1046,9 +1088,103 @@ pub(crate) fn web_only(name: &str) -> bool {
     KNOWN_PLACES.contains(&name) && !APPS.contains(&name)
 }
 
+/// "close the last tab", "go to the second last tab", "close the last two tabs".
+fn tab_by_place(said: &[&str]) -> Option<Vec<Step>> {
+    let (close, rest) = match said {
+        ["close", rest @ ..] => (true, rest),
+        ["open" | "show" | "select", rest @ ..] | ["go" | "switch" | "move", "to", rest @ ..] => (false, rest),
+        ["switch", rest @ ..] => (false, rest),
+        _ => return None,
+    };
+    let rest: Vec<&str> =
+        rest.iter().copied().filter(|w| !["the", "my", "also", "too", "to", "browser", "opened"].contains(w)).collect();
+    let place = |w: &str| {
+        Some(match w {
+            "first" | "1st" | "one" => 1,
+            "second" | "2nd" | "two" => 2,
+            "third" | "3rd" | "three" => 3,
+            "fourth" | "4th" | "four" => 4,
+            "fifth" | "5th" | "five" => 5,
+            "sixth" | "6th" | "six" => 6,
+            "seventh" | "7th" | "seven" => 7,
+            "eighth" | "8th" | "eight" => 8,
+            "last" | "rightmost" => -1,
+            _ => return None,
+        })
+    };
+    let one = |at| Some(vec![Step::Tab { at, close }]);
+    match rest.as_slice() {
+        ["new", "tab"] if close => one(0),
+        [w, "tab"] => one(place(w)?),
+        ["tab", w] | ["tab", "number", w] => one(place(w).or_else(|| w.parse().ok().filter(|n| (1..100).contains(n)))?),
+        [w, "last", "tab"] => one(-place(w).filter(|n| *n > 1)?),
+        ["last", n, "tabs"] if close => {
+            let n = place(n).or_else(|| n.parse().ok())?;
+            // More than a few is a lot to lose to one misheard word.
+            (2..=5).contains(&n).then(|| vec![Step::Tab { at: -1, close }; n as usize])
+        }
+        _ => None,
+    }
+}
+
+/// "close x" where x is no app that is known: a tab of that name, never the window in front.
+fn close_named(said: &[&str]) -> Option<Step> {
+    // Parts of a window, which are looked for on screen.
+    const PARTS: &[&str] = &[
+        "sidebar",
+        "side",
+        "bar",
+        "panel",
+        "menu",
+        "chat",
+        "notification",
+        "notifications",
+        "ad",
+        "ads",
+        "video",
+        "all",
+        "everything",
+        "banner",
+        "message",
+        "file",
+        "folder",
+        "document",
+        "section",
+        "popup",
+        "dialog",
+        "box",
+        "button",
+        "pane",
+        "tabs",
+        "comment",
+        "comments",
+        "account",
+        "door",
+        "and",
+        "deal",
+        "search",
+        "player",
+        "photo",
+        "image",
+    ];
+    let ["close", name @ ..] = said else { return None };
+    let name: Vec<&str> = name
+        .iter()
+        .copied()
+        .filter(|w| {
+            !["the", "my", "this", "that", "a", "an", "these", "those", "also", "too", "tab", "page"].contains(w)
+        })
+        .collect();
+    let plain = !name.is_empty() && name.len() <= 5 && !name.iter().any(|w| PARTS.contains(w));
+    plain.then(|| Step::CloseSite(app_name(&name)))
+}
+
 /// "close YouTube", "close the Spotify tab": that tab, not the browser.
 fn close_site(said: &[&str]) -> Option<Step> {
     let ["close", rest @ ..] = said else { return None };
+    if let [name @ .., "tab", "also" | "too" | "to" | "as" | "now"] = rest {
+        return close_site(&[&["close"], name, &["tab"]].concat());
+    }
     let rest: Vec<&str> =
         rest.iter().copied().filter(|w| !["the", "my", "this", "that", "a", "an"].contains(w)).collect();
     // Words that say which tab only as "the one in front".
@@ -1165,6 +1301,35 @@ fn command(said: &[&str]) -> Option<Vec<Step>> {
     }
     let said = &same(said)[..];
     let one = |step| Some(vec![step]);
+    if let Some(steps) = tab_by_place(said) {
+        return Some(steps);
+    }
+    // "Switch to the Spotify tab"
+    if let ["switch" | "go", "to", name @ .., "tab"] | ["switch", name @ .., "tab"] = said {
+        let name: Vec<&str> = name.iter().copied().filter(|w| !["the", "my"].contains(w)).collect();
+        const PLACES: &[&str] = &[
+            "new",
+            "next",
+            "previous",
+            "other",
+            "last",
+            "incognito",
+            "private",
+            "a",
+            "this",
+            "that",
+            "to",
+            "in",
+            "and",
+            "another",
+            "fresh",
+            "blank",
+            "back",
+        ];
+        if !name.is_empty() && name.len() < 5 && !name.iter().any(|w| PLACES.contains(w)) {
+            return one(Step::Open(app_name(&name)));
+        }
+    }
     if let Some(step) = playlist(said) {
         return one(step);
     }
@@ -1884,7 +2049,7 @@ fn media(said: &[&str]) -> Option<Step> {
         said.iter().copied().filter(|w| !["the", "my", "this", "that", "current", "it"].contains(w)).collect();
     let media = |m| Some(Step::Media(m));
     if core.starts_with(&["hold", "music"]) || core.starts_with(&["hold", "song"]) {
-        return media(Media::Pause);
+        return media(Media::PauseMusic);
     }
     if said.contains(&"bored") && said.iter().any(|w| ["song", "track"].contains(w)) {
         return media(Media::Next);
@@ -1895,8 +2060,21 @@ fn media(said: &[&str]) -> Option<Step> {
         | ["continue", "playing" | "music" | "song"] => media(Media::Play),
         ["start", "music" | "song"] => Some(Step::Play(None)),
         ["pause"]
-        | ["pause", "music" | "song" | "video" | "playback" | "spotify"]
-        | ["stop", "music" | "song" | "playback" | "playing" | "video"] => media(Media::Pause),
+        | ["pause" | "stop", "video" | "playback" | "trailer" | "movie" | "youtube"]
+        | ["pause" | "stop", "youtube", "video"]
+        | ["stop", "playing"] => media(Media::Pause),
+        ["pause" | "stop", "music" | "song" | "songs" | "track"] => media(Media::PauseMusic),
+        ["pause" | "stop", "spotify"]
+        | ["pause" | "stop", "spotify", "music" | "song" | "songs" | "track"]
+        | ["pause" | "stop", "music" | "song" | "songs" | "track", "on" | "in" | "from", "spotify"] => {
+            media(Media::PauseSpotify)
+        }
+        // "start this x trailer": one that is on screen.
+        ["start" | "play" | "watch", .., "trailer" | "episode" | "clip"]
+            if said.len() > 3 && ["this", "that"].contains(&said[1]) =>
+        {
+            Some(Step::Screen(format!("click {}", core[1..].join(" "))))
+        }
         ["next"]
         | ["skip"]
         | ["next" | "skip", "song" | "track" | "one"]
@@ -2014,9 +2192,10 @@ fn keys(said: &[&str]) -> Option<Vec<Step>> {
         ["new" | "another", "tab"] | ["open", "new" | "another", "tab"] | ["go" | "switch", "to", "new", "tab"] => {
             one("new tab", &[CTRL, 0x54])
         }
-        ["reopen", .., "tab"] | ["restore" | "open", .., "closed", "tab"] => {
-            one("reopen closed tab", &[CTRL, SHIFT, 0x54])
-        }
+        ["reopen", "it" | "that" | "them"]
+        | ["undo", "close" | "closing"]
+        | ["reopen", .., "tab"]
+        | ["restore" | "open", .., "closed", "tab"] => one("reopen closed tab", &[CTRL, SHIFT, 0x54]),
         ["next", "tab"] | ["switch", "tab" | "tabs"] | ["go" | "switch", "to", "next", "tab"] => {
             one("next tab", &[CTRL, 0x09])
         }
@@ -2140,6 +2319,7 @@ pub(crate) fn app_name(said: &[&str]) -> String {
         "microsoft edge" | "edge browser" | "browser edge" => "edge",
         "google chrome" | "chrome browser" | "browser chrome" => "chrome",
         "chat gpt" => "chatgpt",
+        "clod" | "clot" | "claud" => "claude",
         // As it is often misheard.
         "wheel score" | "your score" | "vs score" | "v s code" | "bs code" | "vs court" | "visual studio code" => {
             "vs code"
@@ -2239,6 +2419,9 @@ fn window(said: &[&str]) -> Option<Step> {
         n => n,
     };
     if ["", "it", "folder"].contains(&name.as_str()) {
+        if verb == Verb::Close && !has("window") && !has("windows") && !has("app") && !has("application") {
+            return Some(Step::CloseThis);
+        }
         let pointed = !rest.is_empty() || matches!(first, "close" | "minimize" | "minimise" | "maximize" | "maximise");
         return pointed.then_some(Step::Window(verb, Who::Front));
     }
@@ -2256,7 +2439,8 @@ fn open(said: &[&str]) -> Option<Step> {
         "bottom", "mode", "tab", "one", "and",
     ];
     let mut rest = match said {
-        ["open" | "launch" | "start" | "visit", rest @ ..]
+        ["reopen", "them" | "it", rest @ ..] if !rest.is_empty() => rest,
+        ["open" | "launch" | "start" | "visit" | "reopen", rest @ ..]
         | ["go" | "switch", "to", rest @ ..]
         | ["take", "me", "to", rest @ ..] => rest,
         _ => return None,
@@ -2307,6 +2491,11 @@ pub(crate) fn tidy(steps: Vec<Step>) -> Vec<Step> {
             (Some(Step::Open(app)), Step::Media(Media::Play)) if app == "spotify" => {
                 out.pop();
                 out.push(Step::PlayMusic(None));
+                continue;
+            }
+            // "Switch to Spotify and pause it": not the video playing elsewhere.
+            (Some(Step::Open(app)), Step::Media(Media::Pause)) if app == "spotify" => {
+                out.push(Step::Media(Media::PauseSpotify));
                 continue;
             }
             // "Open my browser and go to incognito mode" is one private window.
@@ -2420,6 +2609,76 @@ mod tests {
     }
     fn clear() -> Vec<Step> {
         vec![Keys("clear text", &[CTRL, 0x41]), Keys("delete text", &[0x2E])]
+    }
+
+    #[test]
+    fn a_refusal_calls_it_off() {
+        for said in [
+            "No.",
+            "No, don't close.",
+            "Don't close stop, stop",
+            "Don't...",
+            "No, stop.",
+            "Cancel.",
+            "do not close that window",
+            "Close all, no, wait",
+            "Don’t close the garden tab",
+        ] {
+            assert!(refuses(said), "{said}");
+        }
+        for said in [
+            "No, close it",
+            "stop the music",
+            "don't close this, close the other tab",
+            "no, open Notepad",
+            "close it",
+            "I don't know",
+            "don't stop the music",
+            "cancel the order",
+        ] {
+            assert!(!refuses(said), "{said}");
+        }
+    }
+
+    #[test]
+    fn closing_means_the_tab_that_was_named() {
+        let site = |name: &str| vec![CloseSite(name.into())];
+        let tab = |at: i32, close: bool| vec![Step::Tab { at, close }];
+        check(&[
+            ("Close garden portal.", site("garden portal")),
+            ("Close garden workbench", site("garden workbench")),
+            ("Close Gemini", site("gemini")),
+            ("Close these two", site("two")),
+            ("Close the new tab.", tab(0, true)),
+            ("Close the last tab.", tab(-1, true)),
+            ("Close last tab to", tab(-1, true)),
+            ("Open the second last tab.", tab(-2, false)),
+            ("close the third tab", tab(3, true)),
+            ("close the last two tabs", [tab(-1, true), tab(-1, true)].concat()),
+            ("Close this tab also", vec![Keys("close tab", &[CTRL, 0x57])]),
+            ("Close.", vec![Step::CloseThis]),
+            ("Close this.", vec![Step::CloseThis]),
+            ("Close this window.", win(Verb::Close, "")),
+            ("Switch the Spotify tab.", vec![Open("spotify".into())]),
+            ("Switch to the garden plans tab", vec![Open("garden plans".into())]),
+            ("Reopen Spotify.", vec![Open("spotify".into())]),
+            ("Reopen the Microsoft Edge", vec![Open("edge".into())]),
+            ("Reopen them my browser", vec![Open("browser".into())]),
+        ]);
+    }
+
+    #[test]
+    fn music_is_not_the_video() {
+        check(&[
+            ("Pause the Spotify music.", vec![M(Media::PauseSpotify)]),
+            ("Pause the music", vec![M(Media::PauseMusic)]),
+            ("Pause the video", vec![M(Media::Pause)]),
+            ("Switch to Spotify and pause it.", vec![Open("spotify".into()), M(Media::PauseSpotify)]),
+            (
+                "Yeah, pause the music and start this Garden trailer.",
+                vec![M(Media::PauseMusic), Screen("click garden trailer".into())],
+            ),
+        ]);
     }
 
     #[test]
@@ -2565,7 +2824,7 @@ mod tests {
             ("Play the first playlist.", vec![Playlist(Which::Nth(1))]),
             ("play my chill playlist", vec![Playlist(Which::Named("chill".into()))]),
             ("resume the music", vec![M(Media::Play)]),
-            ("hold the music for a sec", vec![M(Media::Pause)]),
+            ("hold the music for a sec", vec![M(Media::PauseMusic)]),
             ("I'm bored of this song", vec![M(Media::Next)]),
             ("Unmute this.", vec![Sound { on: true, tab: false }]),
             ("Unmute the video.", vec![Sound { on: true, tab: false }]),
@@ -2584,8 +2843,8 @@ mod tests {
             ("Play it play.", vec![M(Media::Play)]),
             ("resume", vec![M(Media::Play)]),
             ("continue playing", vec![M(Media::Play)]),
-            ("pause the song", vec![M(Media::Pause)]),
-            ("stop the music", vec![M(Media::Pause)]),
+            ("pause the song", vec![M(Media::PauseMusic)]),
+            ("stop the music", vec![M(Media::PauseMusic)]),
             ("next track", vec![M(Media::Next)]),
             ("skip this song", vec![M(Media::Next)]),
             ("previous song", vec![M(Media::Previous)]),
@@ -2670,7 +2929,7 @@ mod tests {
             ("restore Chrome", win(Restore, "chrome")),
             ("make it full screen", win(Maximize, "")),
             ("maximise the browser", win(Maximize, "browser")),
-            ("Close it, please.", win(Close, "")),
+            ("Close it, please.", vec![Step::CloseThis]),
             ("No, close the whole window.", win(Close, "")),
             ("Close Chrome app.", win(Close, "chrome")),
             ("Close the whole window of the Chrome.", win(Close, "chrome")),
@@ -2741,7 +3000,7 @@ mod tests {
             ),
             (
                 "close the new tab and search for Spotify dot com.",
-                vec![Keys("close tab", &[CTRL, 0x57]), Search("spotify.com".into())],
+                vec![Step::Tab { at: 0, close: true }, Search("spotify.com".into())],
             ),
             ("copy it, then paste it", vec![Keys("copy", &[CTRL, 0x43]), Keys("paste", &[CTRL, 0x56])]),
             ("open chrome after that mute", vec![Open("chrome".into()), Step::Volume(Mute)]),

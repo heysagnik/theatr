@@ -1598,22 +1598,96 @@ fn shut(
     closed(2000).then_some(()).ok_or("the tab did not close")
 }
 
-/// Closes the tab showing `name`, and nothing else.
-pub fn close_site(screen: &platform::Screen, name: &str, alive: &dyn Fn() -> bool) -> Result<(), &'static str> {
-    let (window, tab) = site_tab(screen, name).or_else(|| find_tab(screen, name)).ok_or("there is no such tab open")?;
-    let label = name_of(&tab).to_lowercase();
-    if !bring_front(window) || !choose(&tab) {
+pub const NO_TAB: &str = "there is no tab or app open by that name";
+
+/// The one tab that shares a telling word with `name`: "garden portal" is close enough to
+/// "Garden Workbench", unless two tabs would do.
+fn nearly_tab(titles: &[String], name: &str) -> Result<usize, &'static str> {
+    const COMMON: &[&str] = &["portal", "page", "website", "site", "home", "search", "the", "and", "new", "tab"];
+    let words: Vec<&str> = name.split(' ').filter(|w| w.len() > 3 && !COMMON.contains(w)).collect();
+    let mut hits = (0..titles.len()).filter(|&i| words.iter().any(|w| has_words(tab_name(&titles[i]), w)));
+    match (hits.next(), hits.next()) {
+        (Some(at), None) => Ok(at),
+        (Some(_), Some(_)) => Err("more than one tab is like that. Say more of its name"),
+        _ => Err(NO_TAB),
+    }
+}
+
+/// Closes the tab showing `name`, and nothing else. Returns the tab's own name.
+pub fn close_site(screen: &platform::Screen, name: &str, alive: &dyn Fn() -> bool) -> Result<String, &'static str> {
+    let (window, tab) = match site_tab(screen, name).or_else(|| find_tab(screen, name)) {
+        Some(found) => found,
+        None => {
+            let browsers = windows().into_iter().filter(|w| BROWSERS.contains(&w.exe.as_str()));
+            let mut all: Vec<_> =
+                browsers.flat_map(|w| tabs(screen, w.window).into_iter().map(move |t| (w.window, t))).collect();
+            let titles: Vec<String> = all.iter().map(|(_, t)| name_of(t)).collect();
+            all.swap_remove(nearly_tab(&titles, name)?)
+        }
+    };
+    close_tab(screen, window, &tab, alive)
+}
+
+/// Brings one tab forward, makes sure that it is, and closes it.
+fn close_tab(
+    screen: &platform::Screen,
+    window: platform::Window,
+    tab: &IUIAutomationElement,
+    alive: &dyn Fn() -> bool,
+) -> Result<String, &'static str> {
+    let label = name_of(tab);
+    if !bring_front(window) || !choose(tab) {
         return Err("I could not switch to that tab");
     }
     std::thread::sleep(Duration::from_millis(300));
     // Ctrl+W closes whatever is in front, so look before pressing it.
-    let title = platform::title_of(window).to_lowercase();
-    // A player's tab is named after its song, so the tab's own name will do as well.
-    let alike = title.chars().zip(label.chars()).take_while(|(a, b)| a == b).count();
-    if !in_front(window) || !(title.contains(name) || alike >= label.chars().count().clamp(1, 12)) {
+    if !in_front(window) || !is_selected(tab) {
         return Err("that tab did not come forward, so I left it");
     }
-    shut(screen, window, &tab, alive)
+    shut(screen, window, tab, alive)?;
+    Ok(tab_name(&label).chars().take(60).collect())
+}
+
+pub fn tab_count(screen: &platform::Screen, window: platform::Window) -> usize {
+    if app_win::exe_name(window).is_some_and(|exe| is_browser(&exe)) {
+        tabs(screen, window).len()
+    } else {
+        0
+    }
+}
+
+/// Which of `count` tabs is meant: 1 is the first, -1 the last.
+fn tab_index(at: i32, count: usize) -> Option<usize> {
+    let index = if at > 0 { at - 1 } else { count as i32 + at };
+    (at != 0 && (0..count as i32).contains(&index)).then_some(index as usize)
+}
+
+/// Goes to a tab by its place, or closes it. 0 is the empty "New tab", or else the one in front.
+pub fn tab_at(
+    screen: &platform::Screen,
+    window: platform::Window,
+    at: i32,
+    close: bool,
+    alive: &dyn Fn() -> bool,
+) -> Result<String, &'static str> {
+    let mut list = tabs(screen, window);
+    if list.is_empty() {
+        return Err("I cannot see any tabs in this window");
+    }
+    let index = if at == 0 {
+        let fresh = |t: &IUIAutomationElement| tab_name(&name_of(t)).to_lowercase().starts_with("new tab");
+        list.iter().rposition(fresh).or_else(|| list.iter().position(is_selected))
+    } else {
+        tab_index(at, list.len())
+    };
+    let tab = list.swap_remove(index.ok_or("there are not that many tabs")?);
+    if close {
+        return close_tab(screen, window, &tab, alive).map(|name| format!("Closed {name}"));
+    }
+    if !bring_front(window) || !choose(&tab) {
+        return Err("I could not switch to that tab");
+    }
+    Ok(format!("Went to {}", tab_name(&name_of(&tab)).chars().take(60).collect::<String>()))
 }
 
 // ---- media ----
@@ -1655,6 +1729,109 @@ fn resume(session: &Session) -> bool {
     session.TryPlayAsync().and_then(|a| a.join()).unwrap_or(false)
 }
 
+fn pause(session: &Session) -> bool {
+    session.TryPauseAsync().and_then(|a| a.join()).unwrap_or(false)
+}
+
+/// While a song plays, Spotify's tab is named "song • artist" and nothing else.
+fn is_song(title: &str) -> bool {
+    let title = tab_name(title);
+    title.contains(" • ") || title.starts_with("Spotify")
+}
+
+pub fn shows_spotify(window: platform::Window) -> bool {
+    app_win::exe_name(window).is_some_and(|exe| is_browser(&exe)) && is_song(&platform::title_of(window))
+}
+
+/// Pauses the music and leaves a video alone. A browser tells Windows of only one of its
+/// players, so Spotify may have to be paused in its own tab. Returns what was paused.
+pub fn pause_music(screen: &platform::Screen, spotify: bool, alive: &dyn Fn() -> bool) -> Result<String, &'static str> {
+    let browsers: Vec<Win> = windows().into_iter().filter(|w| BROWSERS.contains(&w.exe.as_str())).collect();
+    let mut songs = Vec::new();
+    for w in &browsers {
+        songs.extend(tabs(screen, w.window).into_iter().filter(|t| is_song(&name_of(t))).map(|t| (w.window, t)));
+    }
+    let named = |session: &Session| {
+        let source = session.SourceAppUserModelId().map(|s| s.to_string().to_lowercase()).unwrap_or_default();
+        let song = format!("{} • {}", title(session).unwrap_or_default(), artist(session).unwrap_or_default());
+        source.contains("spotify") || songs.iter().any(|(_, t)| tab_name(&name_of(t)).starts_with(&song))
+    };
+    if let Some(session) = sessions().iter().find(|s| playing(s) && named(s)) {
+        let start = Instant::now();
+        if pause(session) {
+            while start.elapsed() < Duration::from_secs(2) {
+                if !playing(session) {
+                    return Ok(title(session).unwrap_or_else(|| "the music".into()));
+                }
+                std::thread::sleep(POLL);
+            }
+        }
+        return Err("it is still playing");
+    }
+    // Its tab, and then back to the one that was in front.
+    let front = platform::target_window(None);
+    for (window, tab) in &songs {
+        let before = tabs(screen, *window).into_iter().find(is_selected);
+        if !bring_front(*window) || !choose(tab) {
+            continue;
+        }
+        let paused = press_player(screen, *window, alive);
+        if let Some(before) = before {
+            choose(&before);
+        }
+        if let Some(front) = front {
+            bring_front(front);
+        }
+        match paused {
+            Some(done) => return done.map(|()| "Spotify".into()),
+            None => continue,
+        }
+    }
+    if spotify {
+        return Err("Spotify is not playing");
+    }
+    media(Media::Pause)
+}
+
+/// Presses Pause in Spotify's own bar. `None`: nothing plays there.
+fn press_player(
+    screen: &platform::Screen,
+    window: platform::Window,
+    alive: &dyn Fn() -> bool,
+) -> Option<Result<(), &'static str>> {
+    let button = || {
+        let controls = screen.controls(window, 600).unwrap_or_default();
+        let names: Vec<String> = controls.iter().map(|c| c.name.clone()).collect();
+        player_button(&names).map(|at| controls[at].clone())
+    };
+    let start = Instant::now();
+    let found = loop {
+        match button() {
+            Some(found) => break found,
+            None if alive() && start.elapsed() < Duration::from_secs(3) => {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            None => return None,
+        }
+    };
+    if found.name != "Pause" {
+        return None;
+    }
+    let tree = screen.tree(window).ok()?;
+    let element = tree.node_of(&found).and_then(|at| tree.element(at))?;
+    if let Err(why) = press(screen, window, element, alive) {
+        return Some(Err(why));
+    }
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(150));
+        if button().is_some_and(|b| b.name == "Play") {
+            return Some(Ok(()));
+        }
+    }
+    Some(Err("I pressed pause, but it is still playing"))
+}
+
 /// Returns the track's title.
 pub fn media(what: Media) -> Result<String, &'static str> {
     let list = sessions();
@@ -1666,7 +1843,7 @@ pub fn media(what: Media) -> Result<String, &'static str> {
     let session = active.or(idle).ok_or("nothing is loaded to play")?;
     let done = match what {
         Media::Play => active.is_some() || resume(session),
-        Media::Pause => session.TryPauseAsync().and_then(|a| a.join()).unwrap_or(false),
+        Media::Pause | Media::PauseMusic | Media::PauseSpotify => pause(session),
         Media::Next => session.TrySkipNextAsync().and_then(|a| a.join()).unwrap_or(false),
         Media::Previous => session.TrySkipPreviousAsync().and_then(|a| a.join()).unwrap_or(false),
     };
@@ -2684,6 +2861,7 @@ mod tests {
             ])
             .arg("https://www.youtube.com/watch?v=aqz-KE-bpKQ")
             .arg("data:text/html,<title>Zebra Crossing Plans</title>")
+            .arg("data:text/html,<title>Heron Notes</title>")
             .spawn()
             .unwrap();
         let screen = platform::Screen::new().unwrap();
@@ -2716,8 +2894,11 @@ mod tests {
                 done.push(page_player(&screen, own.window, true, &|| true).unwrap_or(Err("no play button")));
                 let count = tabs(&screen, own.window).len();
                 std::thread::sleep(Duration::from_millis(300));
-                closed =
-                    Some((close_site(&screen, "zebra crossing", &|| true), count, tabs(&screen, own.window).len()));
+                let last = tab_at(&screen, own.window, -1, true, &|| true);
+                std::thread::sleep(Duration::from_millis(300));
+                // Near enough to its name, as people say it.
+                let near = close_site(&screen, "zebra portal", &|| true);
+                closed = Some((last, near, count, tabs(&screen, own.window).len()));
             }
         }
         let _ = child.kill();
@@ -2729,7 +2910,19 @@ mod tests {
         }
         println!("paused, played: {done:?}; closed the named tab: {closed:?}");
         assert_eq!(done, [Ok(()), Ok(())]);
-        assert_eq!(closed, Some((Ok(()), 2, 1)));
+        let gone = |name: &str| Ok(name.to_string());
+        assert_eq!(closed, Some((gone("Closed Heron Notes"), gone("Zebra Crossing Plans"), 3, 1)));
+    }
+
+    #[test]
+    fn a_tab_is_picked_with_care() {
+        let titles: Vec<String> = ["Garden Workbench", "Inbox", "River Maps", "River Tours"].map(String::from).into();
+        assert_eq!(nearly_tab(&titles, "garden portal"), Ok(0));
+        assert_eq!(nearly_tab(&titles, "lake portal"), Err(NO_TAB));
+        assert!(nearly_tab(&titles, "river pictures").is_err_and(|e| e != NO_TAB));
+        assert_eq!([tab_index(1, 4), tab_index(-1, 4), tab_index(-2, 4)], [Some(0), Some(3), Some(2)]);
+        assert_eq!([tab_index(5, 4), tab_index(-5, 4), tab_index(0, 4)], [None; 3]);
+        assert!(is_song("Some Song • Some Artist") && !is_song("Some Trailer - YouTube"));
     }
 
     /// Goes to parts of an app that is open: THEATR_PARTS="vs code:extensions,vs code:settings".

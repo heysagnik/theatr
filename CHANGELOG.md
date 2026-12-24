@@ -24,6 +24,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com), and versions 
 - One local model, LFM3-VL-2B, replaces two.
 
 ### Fixed
+- "Close x" closes the tab of that name and never the whole browser window. "No" and
+  "don't close" call off what is about to happen.
+- "Pause the music" pauses the music and not a video that also plays.
 - Drive mode can be seen: the blue pointer goes along with the mouse, at a speed the eye can follow.
 - Files and folders open in File Explorer, with "open it" and "double click" as well as by name.
 - "Pause" pauses the video in front rather than another tab's player.

@@ -374,7 +374,8 @@ impl Agent {
             return;
         }
         let letters: String = words.to_lowercase().chars().filter(|c| c.is_ascii_lowercase() || *c == ' ').collect();
-        if STOP_WORDS.contains(&letters.trim()) {
+        let called_off = !self.dictating.load(Ordering::SeqCst) && intent::refuses(words);
+        if STOP_WORDS.contains(&letters.trim()) || called_off {
             return self.halt();
         }
         let version = {
@@ -668,6 +669,7 @@ impl Agent {
                 "ms": start.elapsed().as_millis() as u64,
             }),
         );
+        let command = command.filter(|c| c.target.as_ref().is_none_or(|t| !shuts_window(words, window, t)));
         if let Some(command) = command {
             // Words are not rewritten, so a self-correction may still name the thing taken
             // back: nothing risky is pressed on one.
@@ -710,6 +712,7 @@ impl Agent {
         // A guess with nothing in common with the request is worse than none.
         let found = found.filter(|f| f.command.target.as_ref().is_some_and(|t| planner::mentions(words, &t.name)));
         let found = found.filter(|f| !unsure_of_risk(words, &f.command));
+        let found = found.filter(|f| f.command.target.as_ref().is_none_or(|t| !shuts_window(words, window, t)));
         // Where the tree does know what is at the point, its name has to fit as well.
         let found = found.filter(|f| {
             let under = f.command.target.as_ref().filter(|_| f.by == "vision").and_then(|t| {
@@ -913,6 +916,7 @@ impl Agent {
                 | Step::Play(_)
                 | Step::Playlist(_)
                 | Step::CloseSite(_)
+                | Step::Media(Media::PauseMusic | Media::PauseSpotify)
                 | Step::SearchWeb(_)
                 | Step::SearchSite { .. }
                 | Step::Item { .. }
@@ -976,8 +980,14 @@ impl Agent {
             },
             Step::Play(query) => return self.play(query.as_deref(), patience, alive, screen, cursor, field),
             Step::Dismiss => self.dismiss(alive, screen, cursor, field)?,
+            Step::Media(what @ (Media::PauseMusic | Media::PauseSpotify)) => {
+                format!("Paused {}", desktop::pause_music(screen, *what == Media::PauseSpotify, alive)?)
+            }
             Step::Media(what) => {
                 if *what == Media::Pause {
+                    if front().is_ok_and(desktop::shows_spotify) {
+                        return Ok(Some(format!("Paused {}", desktop::pause_music(screen, true, alive)?)));
+                    }
                     let page = front().ok().and_then(|w| desktop::page_player(screen, w, false, alive));
                     if let Some(done) = page {
                         done?;
@@ -994,9 +1004,27 @@ impl Agent {
             Step::PlayMusic(query) => format!("Playing {}", desktop::play_music(screen, query.as_deref(), alive)?),
             Step::Playlist(which) => format!("Playing {}", desktop::play_playlist(screen, which, alive)?),
             Step::Sound { on, tab } => desktop::page_sound(screen, front()?, *on, *tab, alive)?,
-            Step::CloseSite(name) => {
-                desktop::close_site(screen, name, alive)?;
-                format!("Closed the {name} tab")
+            Step::CloseSite(name) => match desktop::close_site(screen, name, alive) {
+                Ok(title) => format!("Closed {title}"),
+                Err(desktop::NO_TAB) if desktop::find_app(name).is_some() => {
+                    let app = Step::Window(Verb::Close, Who::App(name.clone()));
+                    return self.step(&app, patience, alive, screen, cursor, field);
+                }
+                Err(why) => return Err(why),
+            },
+            Step::Tab { at, close } => desktop::tab_at(screen, front()?, *at, *close, alive)?,
+            Step::CloseThis => {
+                let window = front()?;
+                match desktop::close_front_tab(screen, window, alive) {
+                    Some(done) => {
+                        done?;
+                        "Closed the tab. Say reopen the tab to get it back".to_string()
+                    }
+                    None => {
+                        let this = Step::Window(Verb::Close, Who::Front);
+                        return self.step(&this, patience, alive, screen, cursor, field);
+                    }
+                }
             }
             Step::Assist(task) => return self.assist(task, alive, screen),
             Step::Ask(question) => {
@@ -1319,8 +1347,7 @@ impl Agent {
             Step::Window(Verb::Close, Who::App(name))
                 if desktop::find_app(name).is_none() && desktop::is_site(name) =>
             {
-                desktop::close_site(screen, name, alive)?;
-                format!("Closed the {name} tab")
+                format!("Closed {}", desktop::close_site(screen, name, alive)?)
             }
             Step::Window(verb, who) => {
                 if *verb == Verb::Close {
@@ -1330,12 +1357,16 @@ impl Agent {
                         _ => front()?,
                     };
                     if !self.options.no_confirm {
-                        let whole = Control {
-                            kind: "window",
-                            name: "Close window".into(),
-                            rect: platform::window_rect(window),
+                        // A browser takes all its pages with it: say so, and wait longer.
+                        let pages = desktop::tab_count(screen, window);
+                        let name = if pages > 1 {
+                            format!("Close the window with all {pages} tabs. Say no to keep it")
+                        } else {
+                            "Close window".into()
                         };
-                        if !self.hold(&whole, self.pause(), alive, cursor) {
+                        let whole = Control { kind: "window", name, rect: platform::window_rect(window) };
+                        let time = if pages > 1 { self.pause() * 2 } else { self.pause() };
+                        if !self.hold(&whole, time, alive, cursor) {
                             return Err("called off");
                         }
                     }
@@ -1933,12 +1964,22 @@ fn take_back(held: &str, typed: &str) -> Option<(String, usize)> {
     Some((rest.to_string(), held[rest.len()..].chars().count()))
 }
 
+/// Would pressing this close the whole window, when something in it was named?
+fn shuts_window(words: &str, window: Window, target: &Control) -> bool {
+    let [_, top, right, _] = platform::window_rect(window);
+    let (x, y) = target.centre();
+    let line = words.to_lowercase();
+    let vague = ["close", "click", "press", "tap", "the", "button", "x", "on", "window", "this", "app"];
+    let named = line.split(|c: char| !c.is_alphanumeric()).any(|w| !w.is_empty() && !vague.contains(&w));
+    named && (right - 75..=right).contains(&x) && (top..top + 60).contains(&y)
+}
+
 /// What a step is doing, for the pill.
 fn doing(step: &Step) -> String {
     match step {
         Step::Volume(_) => "Changing the volume".into(),
         Step::Brightness(_) => "Changing the brightness".into(),
-        Step::Media(Media::Pause) => "Pausing".into(),
+        Step::Media(Media::Pause | Media::PauseMusic | Media::PauseSpotify) => "Pausing".into(),
         Step::Media(Media::Next) => "Next track".into(),
         Step::Media(Media::Previous) => "Previous track".into(),
         Step::Media(Media::Play) | Step::PlayMusic(None) | Step::Play(None) => "Starting the music".into(),
@@ -1947,6 +1988,8 @@ fn doing(step: &Step) -> String {
         Step::Playlist(_) => "Finding the playlist".into(),
         Step::Sound { on, .. } => if *on { "Unmuting" } else { "Muting" }.into(),
         Step::CloseSite(name) => format!("Closing {name}"),
+        Step::CloseThis => "Closing this".into(),
+        Step::Tab { close, .. } => if *close { "Closing the tab" } else { "Going to the tab" }.into(),
         Step::Ask(_) => "Looking".into(),
         Step::Assist(task) => match task {
             Task::Write(_) => "Writing".into(),

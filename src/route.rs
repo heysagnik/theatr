@@ -518,7 +518,9 @@ fn borne_out(step: &Step, said: &Said) -> bool {
             everything desktop")
         }
         Step::Window(Verb::Maximize, _) => any("maximize maximise bigger big larger full fill whole enlarge"),
-        Step::Window(Verb::Close, _) | Step::CloseSite(_) => any("close shut quit exit kill rid dismiss"),
+        Step::Window(Verb::Close, _) | Step::CloseSite(_) | Step::CloseThis => {
+            any("close shut quit exit kill rid dismiss")
+        }
         Step::Window(..) => any("restore show bring back focus switch"),
         Step::Snap { .. } => any("left right side half split beside next"),
         Step::SearchWeb(_) | Step::Search(_) | Step::SearchSite { .. } => {
@@ -896,23 +898,23 @@ fn window(how: &str, what: &str, said: &Said) -> Option<Step> {
         "left" => Step::Snap { left: true, who },
         "right" => Step::Snap { left: false, who },
         "close" => {
-            // Something else was named: a site's tab, never the window that happens
-            // to be in front.
-            let named: Vec<&str> = what
-                .split_whitespace()
-                .filter(|w| {
-                    !["the", "my", "this", "window", "app", "screen", "it", "that", "tab", "page", "current"]
-                        .contains(w)
-                })
-                .collect();
-            let other = intent::app_name(&named);
-            if !app && !other.is_empty() && said.text.to_lowercase().contains(&other) {
-                if intent::web_only(&other) {
-                    return said.has(&["close", "shut", "quit", "exit", "kill"]).then_some(Step::CloseSite(other));
-                }
-                if !said.has(&["popup", "pop-up", "dialog", "dialogue", "window", "tab"]) {
-                    return None;
-                }
+            // Something was named: that, never the window that happens to be in front. The
+            // person's own words count; the model tends to give the front page's title.
+            const VAGUE: &[&str] = &[
+                "the", "my", "this", "window", "windows", "app", "screen", "it", "that", "tab", "page", "current", "a",
+                "an", "whole", "please", "now", "for", "me", "can", "you", "of", "down", "out", "popup", "pop-up",
+                "dialog", "dialogue", "and", "rid", "one", "just", "so", "up",
+            ];
+            let verbs = ["close", "shut", "quit", "exit", "kill", "get"];
+            let words = said.words();
+            let after = words.iter().position(|w| verbs.contains(w)).map_or(0, |at| at + 1);
+            let own: Vec<&str> = words[after..].iter().copied().filter(|w| !VAGUE.contains(w)).collect();
+            let other = intent::app_name(&own);
+            if !app && intent::web_only(&other) {
+                return said.has(&["close", "shut", "quit", "exit", "kill"]).then_some(Step::CloseSite(other));
+            }
+            if !app && !own.is_empty() && !said.has(&["popup", "pop-up", "dialog", "dialogue"]) {
+                return None;
             }
             let asked = said.has(&["close", "shut", "quit", "exit", "kill", "rid"]);
             // Closing the whole window is not closing a part of it.
@@ -937,8 +939,10 @@ fn window(how: &str, what: &str, said: &Said) -> Option<Step> {
                 Step::Keys("escape", &[0x1B])
             } else if part && !app {
                 return None;
-            } else {
+            } else if app || said.has(&["window", "app"]) {
                 Step::Window(Verb::Close, who)
+            } else {
+                Step::CloseThis
             }
         }
         _ => return None,
