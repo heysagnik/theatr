@@ -1,4 +1,4 @@
-//! The diagnostic log and task traces, on this laptop only and for a week only.
+//! The diagnostic log and task traces, on this computer only and for a week only.
 
 use std::time::Duration;
 

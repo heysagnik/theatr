@@ -149,3 +149,30 @@ fn takes_one_member_from_an_archive() {
     assert!(group.installed(&dir) && !dir.join("downloads/w.whl").exists());
     let _ = fs::remove_dir_all(dir);
 }
+
+/// Everything setup downloads, from the real servers, into the folder THEATR_FRESH (2.6 GB).
+#[test]
+#[ignore]
+fn live_first_download() {
+    let folder = PathBuf::from(std::env::var("THEATR_FRESH").expect("an empty folder"));
+    fs::create_dir_all(&folder).unwrap();
+    let begun = std::time::Instant::now();
+    let job = start(catalogue(), folder.clone());
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let (files, ended) = job.snapshot();
+        if ended {
+            for (file, item) in files.iter().zip(catalogue().iter().flat_map(|g| &g.items)) {
+                println!("{:?} {} {}", file.state, size_text(file.size), item.url.rsplit('/').next().unwrap());
+            }
+            assert!(files.iter().all(|f| f.state == State::Done));
+            break;
+        }
+    }
+    println!("finished in {:?}", begun.elapsed());
+    for part in
+        ["engine/llama-server.exe", "engine/cudart64_13.dll", "runtime/onnxruntime.dll", "vad/silero_vad_v6.onnx"]
+    {
+        assert!(folder.join(part).is_file(), "{part}");
+    }
+}

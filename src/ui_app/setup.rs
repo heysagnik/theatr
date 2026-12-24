@@ -192,7 +192,7 @@ impl Setup {
 
     fn fresh(&mut self, ui: &mut egui::Ui, enter: bool) {
         kit::header(ui, "Set up Theatr");
-        kit::para(ui, "Say what you want done. It all runs on this laptop.");
+        kit::para(ui, "Say what you want done. It all runs on this computer.");
         ui.add_space(24.0);
         let models = &self.settings.models_dir;
         let missing: u64 = match self.preview {

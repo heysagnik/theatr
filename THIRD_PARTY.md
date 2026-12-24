@@ -7,6 +7,12 @@
 | Inter (font) | SIL Open Font License 1.1, `assets/fonts/Inter-LICENSE.txt` |
 | Lucide (icon font) | `assets/fonts/Lucide-LICENSE.txt` |
 
+## Added to the installer
+
+| What | Licence |
+|---|---|
+| Microsoft Visual C++ runtime (four files) | Microsoft's redistributable terms |
+
 ## Downloaded by setup
 
 | What | Used for | Licence |

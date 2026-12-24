@@ -6,6 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com), and versions 
 ## [Unreleased]
 
 ### Added
+- An installer for one person, with no administrator rights, and an uninstaller.
 - Finding things by the structure of the window: lists, cards, dialogs and regions.
 - Drive mode: the pointer visibly moves, clicks, scrolls and types.
 - Reading the picture when a window has no usable accessibility tree.

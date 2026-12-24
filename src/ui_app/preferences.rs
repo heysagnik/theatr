@@ -63,7 +63,7 @@ impl Preferences {
             kit::divider(ui);
             let (forgetting, forgotten) = (&mut self.forgetting, &mut self.forgotten);
             let message = &mut self.message;
-            kit::row(ui, "Memory", "What you tell it about yourself, on this laptop", |ui| {
+            kit::row(ui, "Memory", "What you tell it about yourself, on this computer", |ui| {
                 kit::switch(ui, &mut s.memory, "Memory");
                 ui.add_space(8.0);
                 if *forgetting {

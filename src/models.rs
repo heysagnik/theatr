@@ -51,6 +51,15 @@ impl Server {
             .args(["--port", &port.to_string()])
             .stdout(log.try_clone()?)
             .stderr(log);
+        // The engine needs Microsoft's C++ runtime. The installer puts it beside this
+        // program, for computers that do not have it.
+        if let Some(own) = std::env::current_exe().ok().as_deref().and_then(Path::parent) {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let all = std::iter::once(own.to_path_buf()).chain(std::env::split_paths(&path));
+            if let Ok(all) = std::env::join_paths(all) {
+                command.env("PATH", all);
+            }
+        }
         // A port someone else holds would otherwise answer /health for us.
         if std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
             return Err(format!("port {port} is in use; is another copy running?").into());
@@ -65,7 +74,7 @@ impl Server {
         let server = Server { child: Mutex::new(child), http, base: format!("http://127.0.0.1:{port}") };
         for _ in 0..240 {
             if server.child.lock().unwrap().try_wait()?.is_some() {
-                return Err(format!("{name} failed to start, see app/logs/{name}.log").into());
+                return Err(format!("{name} failed to start, see {name}.log in the logs folder").into());
             }
             if server.http.get(format!("{}/health", server.base)).call().is_ok() {
                 return Ok(server);

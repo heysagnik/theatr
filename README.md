@@ -29,6 +29,12 @@ More in [docs/architecture.md](docs/architecture.md).
 - An NVIDIA GPU with about 2 GB of free memory (developed on an RTX 2050, 4 GB)
 - About 3 GB of disk space for the models
 
+## Install
+
+Run `Theatr-Setup-<version>.exe`. It needs no administrator rights and installs for you only.
+It is not code-signed yet, so Windows may warn about an unknown publisher. The first start
+downloads the models (2.59 GB). Uninstall from Windows Settings, Apps.
+
 ## Build
 
 Install [Rust](https://rustup.rs), then:
@@ -38,7 +44,7 @@ cargo build --release
 .\target\release\theatr.exe
 ```
 
-The first start offers to download the models (2.59 GB).
+To make the installer, with [Inno Setup](https://jrsoftware.org/isinfo.php): `installer\build.ps1`.
 
 ## Use
 
