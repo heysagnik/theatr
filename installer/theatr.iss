@@ -48,7 +48,9 @@ Name: "{userprograms}\Theatr"; Filename: "{app}\theatr.exe"
 Name: "{userdesktop}\Theatr"; Filename: "{app}\theatr.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\theatr.exe"; Description: "Open Theatr"; Flags: nowait postinstall skipifsilent
+; Through Explorer: started by Setup itself it would inherit Setup's RedirectionGuard, under
+; which neither Theatr nor any app it opens can follow linked folders.
+Filename: "{win}\explorer.exe"; Parameters: """{app}\theatr.exe"""; Description: "Open Theatr"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
 Type: files; Name: "{app}\theatr.old.exe"
