@@ -74,8 +74,17 @@ pub fn show_screen(page: &str, title: windows::core::PCWSTR) {
     }
 }
 
-/// Opened from Explorer or the Start menu, the console is only ours: close it.
-/// From a terminal it is shared, and stays for the output.
+/// Run from a terminal with a command that prints, print there. The app itself stays
+/// apart from the terminal, so that closing it does not end Theatr.
+pub fn use_terminal() {
+    use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    if std::env::args().skip(1).any(|a| !["--background", "setup", "settings"].contains(&a.as_str())) {
+        let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    }
+}
+
+/// Puts a test, which has a console, in the state the app runs in.
+#[cfg(test)]
 pub fn drop_own_console() {
     use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
     let mut ids = [0u32; 2];

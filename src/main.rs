@@ -1,4 +1,7 @@
 //! Voice computer-use agent. Every model runs on this machine.
+// A windowed program: Windows opens no terminal for it, whichever screen comes first.
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
 mod agent;
 mod app_win;
 mod assistant;
@@ -137,7 +140,6 @@ fn run() -> models::Result<bool> {
         if pill::already_running(!background) {
             return Ok(true);
         }
-        app_win::drop_own_console();
     }
     let chosen = settings::get();
     if chosen.start_with_windows && !typed && !no_pill {
@@ -204,6 +206,7 @@ fn run() -> models::Result<bool> {
 }
 
 fn main() -> std::process::ExitCode {
+    app_win::use_terminal();
     // The models are ended by the job object, so returning is enough.
     match run() {
         Ok(true) => std::process::ExitCode::SUCCESS,

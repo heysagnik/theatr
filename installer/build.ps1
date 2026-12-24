@@ -17,7 +17,9 @@ try {
     cargo build --release --locked --target-dir "$($meta.target_directory)\installer-build"
     if ($LASTEXITCODE) { throw 'the build failed' }
     $exe = "$($meta.target_directory)\installer-build\release\theatr.exe"
-    $bytes = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($exe))
+    $raw = [IO.File]::ReadAllBytes($exe)
+    if ([BitConverter]::ToUInt16($raw, [BitConverter]::ToInt32($raw, 0x3c) + 92) -ne 2) { throw 'it would open a terminal' }
+    $bytes = [Text.Encoding]::Latin1.GetString($raw)
     if ($bytes.Contains($env:USERNAME)) { throw 'the program still contains your user name' }
 
     $runtime = "$env:SystemRoot\System32"

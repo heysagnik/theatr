@@ -19,6 +19,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com), and versions 
 - One local model, LFM3-VL-2B, replaces two.
 
 ### Fixed
+- No terminal window opens beside setup.
 - Sites and searches stay in the private window while you browse privately.
 - Opening apps that have no Start menu shortcut, such as those from the Store, and app names
   that were misheard as a similar word.
