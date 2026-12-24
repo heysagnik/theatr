@@ -1177,8 +1177,8 @@ fn halve(window: platform::Window, left: bool, area: RECT) -> Result<(), &'stati
     ((seen.left - from).abs() <= 12 && (seen.top - area.top).abs() <= 12).then_some(()).ok_or(NO)
 }
 
-/// Two windows side by side. With one name, it goes beside the window in front; with
-/// none, the window in front goes beside the one used before it.
+/// Two windows side by side, left then right. An empty name is the window in front; with
+/// no names, the window in front goes beside the one used before it.
 pub fn split(
     screen: &platform::Screen,
     names: &[String],
@@ -1187,9 +1187,14 @@ pub fn split(
 ) -> Result<String, &'static str> {
     let ours = |w: &Win| w.exe == "theatr.exe";
     let front = front.filter(|&w| windows().iter().any(|x| x.window == w && !ours(x)));
-    let open = |name: &String| match open_named(screen, name, alive) {
-        Err("unknown") => Err("I do not know one of those apps"),
-        done => done.map(|(window, _)| window),
+    let open = |name: &String| {
+        if name.is_empty() {
+            return front.ok_or("there is no window to put it beside");
+        }
+        match open_named(screen, name, alive) {
+            Err("unknown") => Err("I do not know one of those apps"),
+            done => done.map(|(window, _)| window),
+        }
     };
     let (left, right) = match names {
         [] => {
@@ -1198,11 +1203,8 @@ pub fn split(
             let next = next.ok_or("only one window is open. Say open, an app, and in split screen")?;
             (left, next.window)
         }
-        [name] => {
-            let left = front.ok_or("there is no window to put it beside")?;
-            (left, open(name)?)
-        }
         [first, second, ..] => (open(first)?, open(second)?),
+        [_] => return Err("say which two windows"),
     };
     if left == right {
         return Err("those are in the same window");
@@ -2644,6 +2646,20 @@ mod tests {
         println!("paused, played: {done:?}; closed the named tab: {closed:?}");
         assert_eq!(done, [Ok(()), Ok(())]);
         assert_eq!(closed, Some((Ok(()), 2, 1)));
+    }
+
+    /// Puts two real apps side by side and leaves them so: THEATR_SPLIT="notepad,file explorer".
+    #[test]
+    #[ignore]
+    fn live_split_apps() {
+        let Ok(names) = std::env::var("THEATR_SPLIT") else { return };
+        platform::dpi_aware();
+        let screen = platform::Screen::new().unwrap();
+        let names: Vec<String> = names.split(',').map(String::from).collect();
+        let done = split(&screen, &names, None, &|| true);
+        let at = names.iter().map(|n| find_app(n).and_then(|w| seen_rect(w.window)));
+        println!("split {done:?}: {:?}", at.collect::<Vec<_>>());
+        assert!(done.is_ok());
     }
 
     /// Puts two folder windows of its own side by side and closes them.

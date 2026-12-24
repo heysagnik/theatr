@@ -156,7 +156,8 @@ pub enum Step {
     Open(String),
     /// "open it", "double click": what is selected in File Explorer.
     OpenSelected,
-    /// Two windows side by side: these apps, or with fewer, what is already there.
+    /// Two windows side by side, left then right: "" is the one in front. None named: the
+    /// one in front and the one before it.
     Split(Vec<String>),
     /// "create a folder called x": an ending of "" is a folder.
     Create {
@@ -224,6 +225,9 @@ pub enum Step {
 /// Otherwise one or more steps, in order. Anything unsure is a `Screen` step.
 pub fn parse(words: &str) -> Option<Vec<Step>> {
     let tokens = tokens(words);
+    if let Some(step) = split(strip_leads(&words_of(&tokens))) {
+        return Some(vec![step]);
+    }
     let mut steps = Vec::new();
     // "In a new tab, open x": the tab first, then whatever follows.
     let all = words_of(&tokens);
@@ -851,7 +855,7 @@ fn clause(words: &str, tokens: &[Token]) -> Vec<Step> {
         return vec![Step::OpenSelected];
     }
     let heard: Vec<&str> = rest[..said.len()].iter().map(|t| &words[t.start..t.end]).collect();
-    if let Some(step) = split(said).or_else(|| crate::files::parse(said, &heard)) {
+    if let Some(step) = crate::files::parse(said, &heard) {
         return vec![step];
     }
     if let [verb @ ("copy" | "cut"), name @ .., "file" | "folder"] = said {
@@ -1407,27 +1411,101 @@ fn item(said: &[&str]) -> Option<Step> {
     Some(Step::Item { n, kind })
 }
 
-/// "split the screen", "open chrome and notepad in split screen", "open x side by side".
+/// Two windows side by side, however it is put: "split the screen", "make x and y in split
+/// view", "keep x on the left side and y on the right". Read from the whole sentence, as
+/// its parts mean nothing alone. The names are left then right; "" is the window in front.
 fn split(said: &[&str]) -> Option<Step> {
-    let core: Vec<&str> = said.iter().copied().filter(|w| !["the", "a", "my", "this", "it"].contains(w)).collect();
-    let names: &[&str] = match core.as_slice() {
-        ["split"]
-        | ["split", "screen" | "screens" | "window" | "windows" | "mode" | "view"]
-        | ["open" | "go" | "use" | "enter" | "make" | "start", "split", "screen" | "mode" | "view"]
-        | ["open" | "go" | "show" | "put" | "turn", "in" | "into" | "on", "split", "screen" | "mode" | "view"] => &[],
-        ["split", "screen", "with" | "between", names @ ..] => names,
-        ["open" | "show" | "put", names @ .., "in" | "into" | "on", "split", "screen" | "mode" | "view"]
-        | ["open" | "show" | "put", names @ .., "in" | "into" | "on", "split-screen"]
-        | ["open" | "show", names @ .., "side", "by", "side"] => names,
-        ["go", "side", "by", "side"] => &[],
+    const ASKS: &[&str] = &[
+        "open", "make", "put", "show", "keep", "split", "go", "use", "set", "arrange", "place", "move", "have", "turn",
+        "start", "enter", "display", "view", "side", "on", "bring", "launch", "do",
+    ];
+    const SMALL: &[&str] = &[
+        "the", "a", "an", "my", "in", "into", "to", "as", "of", "at", "for", "me", "please", "both", "two", "them",
+        "also", "then", "side", "sides", "half", "mode", "view", "screen", "screens", "window", "windows", "app",
+        "apps", "together", "up", "other", "one", "using", "between", "is", "be", "should",
+    ];
+    let said: Vec<&str> = said.iter().copied().filter(|w| !FILLER.contains(w)).collect();
+    if !said.first().is_some_and(|w| ASKS.contains(w)) {
+        return None;
+    }
+    // Where "split screen" or "side by side" is said, and how many words that takes.
+    let shown = |w: &&str| ["screen", "screens", "mode", "view", "window", "windows"].contains(w);
+    let named = said.windows(3).position(|w| w == ["side", "by", "side"]).map(|at| (at, 3));
+    let named = named.or_else(|| {
+        let at = said.iter().position(|w| ["split", "split-screen", "splitscreen"].contains(w))?;
+        // "split the bill" is not about windows.
+        let next = said[at + 1..].iter().find(|w| !["the", "my", "this"].contains(w));
+        (said[at] != "split" || next.is_none_or(|w| shown(w) || at > 0 && SMALL.contains(w))).then_some((at, 1))
+    });
+    let has = |word: &str| said.contains(&word);
+    let mut words = said.clone();
+    match named {
+        Some((at, count)) => {
+            // "the article about split screen" is a thing to open, not a way to open it.
+            let before = said[..at].iter().rev().find(|w| !["the", "a", "my"].contains(w));
+            let joins = |w: &&str| ["in", "into", "on", "as", "to", "and", "with"].contains(w) || ASKS.contains(w);
+            if count == 1 && !before.is_none_or(joins) {
+                return None;
+            }
+            words.splice(at..at + count, ["and"]);
+        }
+        None if has("left") && has("right") => {}
+        None => return None,
+    }
+    enum Part {
+        Name(String),
+        Side(bool),
+    }
+    let mut parts: Vec<Part> = Vec::new();
+    let mut name: Vec<&str> = Vec::new();
+    for word in words.into_iter().chain(["and"]) {
+        let side = ["left", "right"].contains(&word);
+        let apart = side || ["and", "with", "on", "beside", "next", "keep", "put", "place"].contains(&word);
+        if !apart {
+            // "File Explorer window" is File Explorer, and a verb is only one before a name.
+            if !SMALL.contains(&word) && !(name.is_empty() && ASKS.contains(&word)) {
+                name.push(word);
+            }
+            continue;
+        }
+        if !name.is_empty() {
+            let known = app_name(&name);
+            parts.push(Part::Name(if ["it", "this", "that"].contains(&known.as_str()) {
+                String::new()
+            } else {
+                known
+            }));
+            name.clear();
+        }
+        if side {
+            parts.push(Part::Side(word == "left"));
+        }
+    }
+    // "On the left x, on the right y", or "x on the left and y on the right".
+    let side_first = matches!(parts.first(), Some(Part::Side(_)));
+    let mut names: Vec<(String, Option<bool>)> = Vec::new();
+    let mut side = None;
+    for part in parts {
+        match part {
+            Part::Side(left) if side_first => side = Some(left),
+            Part::Side(left) => {
+                if let Some(last) = names.last_mut() {
+                    last.1 = Some(left);
+                }
+            }
+            Part::Name(name) => names.push((name, side.take())),
+        }
+    }
+    let names = match names.as_slice() {
+        [] if named.is_some() => Vec::new(),
+        [(name, _)] if named.is_some() && name.is_empty() => Vec::new(),
+        [(name, Some(true))] if named.is_some() => vec![name.clone(), String::new()],
+        [(name, _)] if named.is_some() => vec![String::new(), name.clone()],
+        [(first, a), (second, b)] if *a == Some(false) || *b == Some(true) => vec![second.clone(), first.clone()],
+        [(first, _), (second, _)] => vec![first.clone(), second.clone()],
         _ => return None,
     };
-    let names: Vec<String> = names
-        .split(|w| *w == "and" || *w == "with")
-        .map(app_name)
-        .filter(|n| !["", "windows", "both", "apps"].contains(&n.as_str()))
-        .collect();
-    (names.len() <= 2).then_some(Step::Split(names))
+    Some(Step::Split(names))
 }
 
 /// "increase the brightness", "make the screen dimmer", "the screen is too bright".
@@ -1609,11 +1687,6 @@ fn screen_and_snap(said: &[&str]) -> Option<Vec<Step>> {
             _ => (APPS.contains(&name.as_str())).then_some(Who::App(name)),
         }
     };
-    if let [names @ .., "side", "by", "side"] = rest {
-        let mut parts = names.split(|w| *w == "and");
-        let (first, second) = (who(parts.next()?)?, who(parts.next()?)?);
-        return Some(vec![Step::Snap { left: true, who: first }, Step::Snap { left: false, who: second }]);
-    }
     loop {
         rest = match rest {
             [head @ .., "side" | "half"] | [head @ .., "of", "the", "screen"] => head,
@@ -2326,7 +2399,26 @@ mod tests {
         let split = |names: &[&str]| Some(vec![Step::Split(names.iter().map(|n| n.to_string()).collect())]);
         assert_eq!(parse("Open in split mode."), split(&[]));
         assert_eq!(parse("Split the screen."), split(&[]));
-        assert_eq!(parse("Open Notepad in split screen."), split(&["notepad"]));
+        assert_eq!(parse("Open Notepad in split screen."), split(&["", "notepad"]));
+        for said in [
+            "Make VS Code and File Explorer in split mode view.",
+            "put VS Code and File Explorer side by side",
+            "Keep VS Code on the left side and File Explorer on the right side.",
+            "Open File Explorer on the right and VS Code on the left in split screen",
+        ] {
+            assert_eq!(parse(said), split(&["vs code", "file explorer"]), "{said}");
+        }
+        assert_eq!(
+            parse("Open split mode and, uh, on the left side, keep the file explorer and on the right side, keep the VS Code."),
+            split(&["file explorer", "vs code"])
+        );
+        assert_eq!(parse("put this on the left and Notepad on the right"), split(&["", "notepad"]));
+        assert_eq!(parse("split screen with Notepad"), split(&["", "notepad"]));
+        for said in
+            ["open the article about split screen", "type split the screen", "split the bill", "snap this to the left"]
+        {
+            assert!(!matches!(parse(said).as_deref(), Some([Step::Split(_)])), "{said}");
+        }
         assert_eq!(parse("open Chrome and Notepad side by side"), split(&["chrome", "notepad"]));
         assert_eq!(parse("Copy this."), Some(vec![Keys("copy", &[CTRL, 0x43])]));
         assert_eq!(parse("copy the text"), Some(vec![Keys("copy", &[CTRL, 0x43])]));
@@ -2771,7 +2863,7 @@ mod tests {
             ("snap chrome to the right", vec![snap(false, "chrome")]),
             ("move the browser on the left side", vec![snap(true, "browser")]),
             ("put it on the right", vec![snap(false, "")]),
-            ("put chrome and notepad side by side", vec![snap(true, "chrome"), snap(false, "notepad")]),
+            ("put chrome and notepad side by side", vec![Step::Split(vec!["chrome".into(), "notepad".into()])]),
             ("move the cursor left", screen("move the cursor left")),
             ("take a screenshot", vec![Step::Screenshot]),
             ("Screenshot.", vec![Step::Screenshot]),
