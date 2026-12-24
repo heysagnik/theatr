@@ -1,6 +1,7 @@
 //! The agent's own pointer: a click-through window that glides to whatever the
-//! agent is using. It only shows; it never moves or replaces the user's mouse.
+//! agent is using, along with the mouse when the agent moves that. It only shows.
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
@@ -20,33 +21,58 @@ const RECHECK: Duration = Duration::from_millis(90); // between looks for a wind
 const ARROW: [(f32, f32); 7] =
     [(0.0, 0.0), (0.0, 19.0), (4.6, 14.8), (7.8, 21.8), (11.4, 20.2), (8.3, 13.5), (14.2, 13.5)];
 
-pub struct Cursor(Sender<(i32, i32)>);
+/// Where to go, from where if it is to be seen leaving there, and in how many seconds.
+struct Move {
+    from: Option<(i32, i32)>,
+    to: (i32, i32),
+    time: f32,
+}
+
+/// The pointer on show, for whatever moves the mouse.
+static SHOWN: Mutex<Option<Sender<Move>>> = Mutex::new(None);
+
+/// Goes along with the mouse as the agent moves it, so it is seen who is moving it.
+pub fn lead(from: (i32, i32), to: (i32, i32), ms: u64) {
+    if let Some(shown) = SHOWN.lock().unwrap().as_ref() {
+        let _ = shown.send(Move { from: Some(from), to, time: ms.saturating_sub(40) as f32 / 1000.0 });
+    }
+}
+
+pub struct Cursor(Sender<Move>);
 
 impl Cursor {
     pub fn start() -> Cursor {
-        let (send, targets) = channel::<(i32, i32)>();
+        let (send, targets) = channel::<Move>();
+        *SHOWN.lock().unwrap() = Some(send.clone());
         std::thread::spawn(move || {
             let Ok(window) = window() else { return };
             let scale = unsafe { GetDpiForSystem() } as f32 / 96.0;
+            let pad = 24.0 * scale;
             let motion = glass::motion_allowed();
             let accent: Colour = [10, 132, 255, 255];
             let (mut from, mut to, mut at) = ((0.0f32, 0.0f32), (0.0f32, 0.0f32), (0.0f32, 0.0f32));
             let mut since: Option<Instant> = None; // None: hidden
+            let mut glide = GLIDE;
             let mut checked = Instant::now();
             loop {
                 let elapsed = since.map(|s| s.elapsed().as_secs_f32());
                 // Sleep until the next frame, or until something changes.
                 let wait = match elapsed {
                     None => Duration::from_secs(3600),
-                    Some(t) if t < GLIDE + RIPPLE || t > STAY => Duration::from_millis(12),
+                    Some(t) if t < glide + RIPPLE || t > STAY => Duration::from_millis(12),
                     // Still, but other windows may open on top of it.
                     Some(t) => Duration::from_secs_f32((STAY - t + 0.001).min(0.1)),
                 };
                 match targets.recv_timeout(wait) {
-                    Ok((x, y)) => {
-                        to = (x as f32, y as f32);
+                    Ok(next) => {
+                        to = (next.to.0 as f32, next.to.1 as f32);
+                        glide = next.time.max(0.01);
                         // First appearance starts a little below and right of the target.
-                        from = if since.is_some() { at } else { (to.0 + 90.0 * scale, to.1 + 70.0 * scale) };
+                        from = match next.from {
+                            Some((x, y)) => (x as f32, y as f32),
+                            None if since.is_some() => at,
+                            None => (to.0 + 90.0 * scale, to.1 + 70.0 * scale),
+                        };
                         since = Some(Instant::now());
                         raise(window);
                     }
@@ -67,12 +93,11 @@ impl Cursor {
                     }
                     continue;
                 }
-                let p = if motion { (t / GLIDE).min(1.0) } else { 1.0 };
+                let p = if motion { (t / glide).min(1.0) } else { 1.0 };
                 let ease = 1.0 - (1.0 - p).powi(3);
                 at = (from.0 + (to.0 - from.0) * ease, from.1 + (to.1 - from.1) * ease);
-                let ripple = motion.then(|| (t - GLIDE) / RIPPLE).filter(|r| (0.0..1.0).contains(r));
+                let ripple = motion.then(|| (t - glide) / RIPPLE).filter(|r| (0.0..1.0).contains(r));
                 let opacity = (1.0 - (t - STAY).max(0.0) / FADE).clamp(0.0, 1.0);
-                let pad = 24.0 * scale;
                 let image = draw(scale, pad, accent, ripple);
                 glass::paint(window, &image, (at.0 - pad) as i32, (at.1 - pad) as i32, (255.0 * opacity) as u8);
                 unsafe {
@@ -90,7 +115,7 @@ impl Cursor {
     }
 
     pub fn point_at(&self, target: (i32, i32)) {
-        let _ = self.0.send(target);
+        let _ = self.0.send(Move { from: None, to: target, time: GLIDE });
     }
 }
 

@@ -809,6 +809,14 @@ pub fn capture(window: Window) -> Option<Image> {
 }
 
 /// Is this window the one a click at this point would reach?
+#[cfg(test)]
+pub fn what_is_at((x, y): (i32, i32)) -> String {
+    let mut class = [0u16; 128];
+    let window = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+    let n = unsafe { GetClassNameW(window, &mut class) };
+    format!("{} \"{}\"", String::from_utf16_lossy(&class[..n as usize]), title_of(window.0 as Window))
+}
+
 pub fn on_top(window: Window, (x, y): (i32, i32)) -> bool {
     unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) == hwnd(window) }
 }

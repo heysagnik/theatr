@@ -13,7 +13,10 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::Shell::{FOLDERID_Documents, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+use windows::Win32::UI::Shell::{
+    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Pictures, FOLDERID_Profile,
+    SHGetKnownFolderPath, KF_FLAG_DEFAULT,
+};
 use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, FOS_PICKFOLDERS, SIGDN_FILESYSPATH};
 use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
@@ -106,6 +109,20 @@ pub fn open(what: impl AsRef<std::ffi::OsStr>) -> bool {
     done.0 as usize > 32
 }
 
+/// Shows a file or folder picked out in its own folder.
+pub fn reveal(path: &Path) -> bool {
+    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+    unsafe {
+        let item = ILCreateFromPathW(&HSTRING::from(path.as_os_str()));
+        if item.is_null() {
+            return false;
+        }
+        let done = SHOpenFolderAndSelectItems(item, None, 0).is_ok();
+        ILFree(Some(item));
+        done
+    }
+}
+
 /// "notepad.exe" for a window, lower case.
 pub fn exe_name(window: isize) -> Option<String> {
     Some(exe_path(window)?.rsplit('\\').next()?.to_lowercase())
@@ -134,16 +151,51 @@ pub fn free_space(path: &Path) -> Option<u64> {
     Some(free)
 }
 
+/// Where people keep their files.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Known {
+    Desktop,
+    Documents,
+    Downloads,
+    Pictures,
+    Home,
+}
+
+impl Known {
+    pub const ALL: &[Known] = &[Known::Desktop, Known::Documents, Known::Downloads, Known::Pictures, Known::Home];
+
+    pub fn called(name: &str) -> Option<Known> {
+        Some(match name {
+            "desktop" => Known::Desktop,
+            "documents" => Known::Documents,
+            "downloads" => Known::Downloads,
+            "pictures" | "photos" => Known::Pictures,
+            _ => return None,
+        })
+    }
+}
+
 /// The person's Documents folder, wherever Windows has put it.
 pub fn documents() -> PathBuf {
-    let found = unsafe { SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_DEFAULT, None) };
+    known_folder(Known::Documents)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join("Documents"))
+}
+
+pub fn known_folder(place: Known) -> Option<PathBuf> {
+    let id = match place {
+        Known::Desktop => &FOLDERID_Desktop,
+        Known::Documents => &FOLDERID_Documents,
+        Known::Downloads => &FOLDERID_Downloads,
+        Known::Pictures => &FOLDERID_Pictures,
+        Known::Home => &FOLDERID_Profile,
+    };
+    let found = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) };
     let path = found.ok().and_then(|p| {
         let path = unsafe { p.to_string() }.ok();
         unsafe { CoTaskMemFree(Some(p.0 as *const _)) };
         path
     });
     path.map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join("Documents"))
 }
 
 /// Local time now: year, month, day, weekday (0 is Sunday), seconds after midnight.

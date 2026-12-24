@@ -9,14 +9,19 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Sessions,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
-use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoSetProxyBlanket, CoTaskMemFree, CLSCTX_ALL, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
+    RPC_C_IMP_LEVEL_IMPERSONATE,
+};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::System::Wmi::*;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{
@@ -911,6 +916,156 @@ pub fn go(
     }
 }
 
+// ---- File Explorer ----
+
+/// A folder shown by File Explorer, where one click only selects.
+pub fn is_folder_window(window: platform::Window) -> bool {
+    class(window) == "CabinetWClass"
+}
+
+/// The one thing selected in a folder, with its name.
+pub fn selected(
+    screen: &platform::Screen,
+    window: platform::Window,
+) -> Result<(IUIAutomationElement, String), &'static str> {
+    let root = element(screen, window).ok_or("I could not read the window")?;
+    let mut items: Vec<IUIAutomationElement> =
+        find_all(screen, &root, UIA_ListItemControlTypeId).into_iter().filter(is_selected).collect();
+    match items.len() {
+        0 => Err("nothing is selected. Say open and its name"),
+        1 => {
+            let item = items.remove(0);
+            let name = name_of(&item);
+            Ok((item, name))
+        }
+        _ => Err("several things are selected. Say open and a name"),
+    }
+}
+
+/// Picks out the item of this name in a folder, and nothing else with it.
+pub fn select_item(screen: &platform::Screen, window: platform::Window, wanted: &str) -> Result<String, &'static str> {
+    let root = element(screen, window).ok_or("I could not read the window")?;
+    let items = find_all(screen, &root, UIA_ListItemControlTypeId);
+    let names: Vec<String> = items.iter().map(name_of).collect();
+    let words = |name: &str| spaced(&name.to_lowercase()).split_whitespace().collect::<Vec<_>>().join(" ");
+    let wanted = words(wanted);
+    let same = |name: &String| words(name) == wanted;
+    let stem = |name: &String| name.rsplit_once('.').is_some_and(|(stem, _)| words(stem) == wanted);
+    let at = names
+        .iter()
+        .position(same)
+        .or_else(|| names.iter().position(stem))
+        .ok_or("I do not see that in this folder")?;
+    // Select drops whatever else was picked.
+    // The keyboard goes there first: taking it can undo a selection.
+    let _ = bring_front(window) && unsafe { items[at].SetFocus() }.is_ok();
+    std::thread::sleep(Duration::from_millis(80));
+    if !choose(&items[at]) {
+        return Err("I could not select it");
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    if !is_selected(&items[at]) {
+        return Err("I could not select it");
+    }
+    Ok(names[at].clone())
+}
+
+/// Copies or cuts what is selected, and checks that the clipboard took it.
+pub fn copy(window: platform::Window, cut: bool) -> Result<(), &'static str> {
+    use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+    if !bring_front(window) {
+        return Err("that window would not come forward");
+    }
+    let before = unsafe { GetClipboardSequenceNumber() };
+    let terminals = ["windowsterminal.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "conhost.exe"];
+    let terminal = app_win::exe_name(window).is_some_and(|exe| terminals.contains(&exe.as_str()));
+    // In a terminal Ctrl+C would stop what is running.
+    let keys: &[u16] = match (cut, terminal) {
+        (true, _) => &[VK_CONTROL.0, b'X' as u16],
+        (false, true) => &[VK_CONTROL.0, VK_SHIFT.0, b'C' as u16],
+        (false, false) => &[VK_CONTROL.0, b'C' as u16],
+    };
+    // Twice if need be: a key can be lost while the window comes forward.
+    for _ in 0..2 {
+        if !in_front(window) {
+            return Err("that window went behind another");
+        }
+        if !platform::chord(keys) {
+            return Err("Windows did not accept the keys. That window may be run as administrator");
+        }
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(700) {
+            std::thread::sleep(Duration::from_millis(40));
+            if unsafe { GetClipboardSequenceNumber() } != before {
+                return Ok(());
+            }
+        }
+    }
+    Err("nothing was copied. Select something first")
+}
+
+/// The folder a File Explorer window shows. `None`: not a real folder, such as "This PC".
+pub fn folder_shown(window: platform::Window) -> Option<PathBuf> {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    if !is_folder_window(window) {
+        return None;
+    }
+    // Explorer answers these only to a thread with an apartment of its own.
+    let ask = std::thread::spawn(move || unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()?;
+        let path = folder_of(window);
+        CoUninitialize();
+        path
+    });
+    ask.join().ok().flatten()
+}
+
+fn folder_of(window: platform::Window) -> Option<PathBuf> {
+    use windows::core::Interface;
+    use windows::Win32::System::Com::IServiceProvider;
+    use windows::Win32::UI::Shell::{
+        IFolderView, IPersistFolder2, IShellBrowser, IShellWindows, SHGetPathFromIDListW, SID_STopLevelBrowser,
+        ShellWindows,
+    };
+    // Each tab is a browser of its own; only the one in front is visible.
+    let path = |i: i32, list: &IShellWindows| -> windows::core::Result<Option<PathBuf>> {
+        unsafe {
+            let tab = list.Item(&VARIANT::from(i))?.cast::<IServiceProvider>()?;
+            let browser: IShellBrowser = tab.QueryService(&SID_STopLevelBrowser)?;
+            let own = browser.GetWindow()?;
+            if GetAncestor(own, GA_ROOT) != hwnd(window) || !IsWindowVisible(own).as_bool() {
+                return Ok(None);
+            }
+            let folder: IPersistFolder2 = browser.QueryActiveShellView()?.cast::<IFolderView>()?.GetFolder()?;
+            let item = folder.GetCurFolder()?;
+            let mut text = [0u16; 260];
+            let real = SHGetPathFromIDListW(item, &mut text).as_bool();
+            CoTaskMemFree(Some(item as *const _));
+            let end = text.iter().position(|c| *c == 0).unwrap_or(0);
+            Ok((real && end > 0).then(|| PathBuf::from(String::from_utf16_lossy(&text[..end]))))
+        }
+    };
+    let list: IShellWindows = unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) }.ok()?;
+    (0..unsafe { list.Count() }.ok()?).find_map(|i| path(i, &list).ok().flatten())
+}
+
+/// What is in front, to tell afterwards whether something opened.
+pub fn in_view(window: platform::Window) -> (isize, String) {
+    (unsafe { GetForegroundWindow() }.0 as isize, platform::title_of(window))
+}
+
+/// Waits for the folder to change or another window to come forward.
+pub fn opened(window: platform::Window, before: &(isize, String), alive: &dyn Fn() -> bool) -> bool {
+    let start = Instant::now();
+    while alive() && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(POLL);
+        if in_view(window) != *before {
+            return true;
+        }
+    }
+    false
+}
+
 // ---- window verbs ----
 
 /// Posted and async calls only: a hung app cannot block us.
@@ -977,6 +1132,92 @@ pub fn snap(left: bool, who: &Who, front: Option<platform::Window>) -> Result<St
     Ok(app_win::exe_name(window).unwrap_or_default())
 }
 
+/// Where a window is seen to be, without the invisible edge Windows gives it.
+fn seen_rect(window: platform::Window) -> Option<RECT> {
+    let mut seen = RECT::default();
+    let size = std::mem::size_of::<RECT>() as u32;
+    unsafe { DwmGetWindowAttribute(hwnd(window), DWMWA_EXTENDED_FRAME_BOUNDS, &mut seen as *mut _ as *mut _, size) }
+        .ok()?;
+    Some(seen)
+}
+
+/// Fits a window to the left or right half of this screen.
+fn halve(window: platform::Window, left: bool, area: RECT) -> Result<(), &'static str> {
+    const NO: &str = "one of those windows would not move";
+    let target = hwnd(window);
+    let start = Instant::now();
+    unsafe {
+        if IsIconic(target).as_bool() || IsZoomed(target).as_bool() {
+            let _ = ShowWindowAsync(target, SW_RESTORE);
+        }
+        while IsIconic(target).as_bool() || IsZoomed(target).as_bool() {
+            if start.elapsed() > Duration::from_secs(2) {
+                return Err(NO);
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+    let middle = (area.left + area.right) / 2;
+    let (from, to) = if left { (area.left, middle) } else { (middle, area.right) };
+    // Twice: a window that crosses to another screen may change its size on the way.
+    for _ in 0..2 {
+        std::thread::sleep(Duration::from_millis(150));
+        let mut whole = RECT::default();
+        unsafe { GetWindowRect(target, &mut whole) }.map_err(|_| NO)?;
+        let seen = seen_rect(window).ok_or(NO)?;
+        let (l, t) = (seen.left - whole.left, seen.top - whole.top);
+        let (r, b) = (whole.right - seen.right, whole.bottom - seen.bottom);
+        let size = (to - from + l + r, area.bottom - area.top + t + b);
+        let how = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+        unsafe { SetWindowPos(target, None, from - l, area.top - t, size.0, size.1, how) }.map_err(|_| NO)?;
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    // Some apps have a smallest width, so only the edge it starts from is checked.
+    let seen = seen_rect(window).ok_or(NO)?;
+    ((seen.left - from).abs() <= 12 && (seen.top - area.top).abs() <= 12).then_some(()).ok_or(NO)
+}
+
+/// Two windows side by side. With one name, it goes beside the window in front; with
+/// none, the window in front goes beside the one used before it.
+pub fn split(
+    screen: &platform::Screen,
+    names: &[String],
+    front: Option<platform::Window>,
+    alive: &dyn Fn() -> bool,
+) -> Result<String, &'static str> {
+    let ours = |w: &Win| w.exe == "theatr.exe";
+    let front = front.filter(|&w| windows().iter().any(|x| x.window == w && !ours(x)));
+    let open = |name: &String| match open_named(screen, name, alive) {
+        Err("unknown") => Err("I do not know one of those apps"),
+        done => done.map(|(window, _)| window),
+    };
+    let (left, right) = match names {
+        [] => {
+            let left = front.ok_or("there is no window to split with")?;
+            let next = windows().into_iter().find(|w| w.window != left && !w.minimized && !ours(w));
+            let next = next.ok_or("only one window is open. Say open, an app, and in split screen")?;
+            (left, next.window)
+        }
+        [name] => {
+            let left = front.ok_or("there is no window to put it beside")?;
+            (left, open(name)?)
+        }
+        [first, second, ..] => (open(first)?, open(second)?),
+    };
+    if left == right {
+        return Err("those are in the same window");
+    }
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if !unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd(left), MONITOR_DEFAULTTONEAREST), &mut info) }.as_bool() {
+        return Err("I could not read the screen's size");
+    }
+    halve(right, false, info.rcWork)?;
+    halve(left, true, info.rcWork)?;
+    bring_front(right);
+    bring_front(left);
+    Ok("Split the screen".into())
+}
+
 /// The whole screen, saved by Windows in Pictures\Screenshots.
 pub fn screenshot() {
     platform::chord(&[VK_LWIN.0, VK_SNAPSHOT.0]);
@@ -994,6 +1235,81 @@ fn speakers() -> windows::core::Result<IAudioEndpointVolume> {
     unsafe {
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         devices.GetDefaultAudioEndpoint(eRender, eMultimedia)?.Activate(CLSCTX_ALL, None)
+    }
+}
+
+/// The built-in screen's brightness. Returns the new percent, as Windows reports it.
+pub fn brightness(change: &Volume) -> Result<u8, &'static str> {
+    const NONE: &str = "this screen does not let Windows change its brightness";
+    let connect = || -> windows::core::Result<IWbemServices> {
+        unsafe {
+            let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_ALL)?;
+            let empty = BSTR::new();
+            let wmi = locator.ConnectServer(&BSTR::from("ROOT\\WMI"), &empty, &empty, &empty, 0, &empty, None)?;
+            // 10: Windows sign-in; 0: no authorization service.
+            CoSetProxyBlanket(&wmi, 10, 0, None, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, None, EOAC_NONE)?;
+            Ok(wmi)
+        }
+    };
+    let wmi = connect().map_err(|_| "I could not reach the screen's settings")?;
+    let first = |class: &str| -> Option<IWbemClassObject> {
+        unsafe {
+            let query = BSTR::from(format!("SELECT * FROM {class} WHERE Active = TRUE"));
+            let how = WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY;
+            let list = wmi.ExecQuery(&BSTR::from("WQL"), &query, how, None).ok()?;
+            let mut row = [None];
+            let mut count = 0;
+            let _ = list.Next(3000, &mut row, &mut count);
+            row[0].take()
+        }
+    };
+    let get = |object: &IWbemClassObject, name: PCWSTR| -> Option<VARIANT> {
+        let mut value = VARIANT::default();
+        unsafe { object.Get(name, 0, &mut value, None, None) }.ok()?;
+        Some(value)
+    };
+    let read = || {
+        let now = get(&first("WmiMonitorBrightness")?, w!("CurrentBrightness"))?;
+        i32::try_from(&now).ok().and_then(|n| u8::try_from(n).ok())
+    };
+    let now = read().ok_or(NONE)?;
+    let level = match *change {
+        Volume::Up(by) => now.saturating_add(by).min(100),
+        Volume::Down(by) => now.saturating_sub(by),
+        Volume::Set(to) => to.min(100),
+        Volume::Mute | Volume::Unmute => now,
+    };
+    if level == now {
+        return Ok(now);
+    }
+    let set = || -> Option<()> {
+        unsafe {
+            let class = BSTR::from("WmiMonitorBrightnessMethods");
+            let method = BSTR::from("WmiSetBrightness");
+            let path = BSTR::try_from(&get(&first("WmiMonitorBrightnessMethods")?, w!("__PATH"))?).ok()?;
+            let mut kind = None;
+            wmi.GetObject(&class, WBEM_GENERIC_FLAG_TYPE(0), None, Some(&mut kind), None).ok()?;
+            let mut takes = None;
+            kind?.GetMethod(PCWSTR(method.as_ptr()), 0, &mut takes, std::ptr::null_mut()).ok()?;
+            let values = takes?.SpawnInstance(0).ok()?;
+            values.Put(w!("Timeout"), 0, &VARIANT::from(0i32), 0).ok()?;
+            values.Put(w!("Brightness"), 0, &VARIANT::from(level), 0).ok()?;
+            wmi.ExecMethod(&path, &method, WBEM_GENERIC_FLAG_TYPE(0), None, &values, None, None).ok()
+        }
+    };
+    set().ok_or(NONE)?;
+    // The screen fades to it.
+    let start = Instant::now();
+    loop {
+        let shown = read().unwrap_or(now);
+        // Some screens have only a few levels, so near is enough.
+        if shown == level || shown != now && start.elapsed() > Duration::from_secs(1) {
+            return Ok(shown);
+        }
+        if start.elapsed() > Duration::from_secs(2) {
+            return Err("the brightness did not change");
+        }
+        std::thread::sleep(POLL);
     }
 }
 
@@ -1077,9 +1393,7 @@ pub fn page_sound(
     // Under a tooltip the button cannot be reached by where it is, only by what it is.
     let tree = screen.tree(window).map_err(|_| "I could not read the window")?;
     let button = tree.node_of(&controls[at]).and_then(|at| tree.element(at)).ok_or("I found no mute button here")?;
-    if !screen.activate(button, false) && press(screen, window, button, alive).is_err() {
-        return Err("I could not press the mute button");
-    }
+    press(screen, window, button, alive)?;
     let start = Instant::now();
     while alive() && start.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(150));
@@ -1092,27 +1406,128 @@ pub fn page_sound(
     Err("I pressed it, but the sound did not change")
 }
 
+/// A video player's own play or pause button, among these names. A bare "Play" is on
+/// every song and card, so only one with its shortcut or "video" counts.
+fn video_button(names: &[String], verb: &str) -> Option<usize> {
+    names.iter().position(|name| {
+        let name = name.to_lowercase();
+        let rest = name.strip_prefix(verb).map(str::trim);
+        rest.is_some_and(|r| r == "(k)" || r == "video" || r.starts_with("keyboard shortcut"))
+            || verb == "pause" && name == "pause"
+    })
+}
+
+/// Plays or pauses the video on the page in front, and checks that its button changed.
+/// A browser gives Windows one player for all its tabs, which may be another tab's.
+/// `None`: there is no such button here.
+pub fn page_player(
+    screen: &platform::Screen,
+    window: platform::Window,
+    play: bool,
+    alive: &dyn Fn() -> bool,
+) -> Option<Result<(), &'static str>> {
+    if !app_win::exe_name(window).is_some_and(|exe| is_browser(&exe)) {
+        return None;
+    }
+    let (verb, other) = if play { ("play", "pause") } else { ("pause", "play") };
+    let find = |verb: &str| {
+        let controls = screen.controls(window, 600).unwrap_or_default();
+        let names: Vec<String> = controls.iter().map(|c| c.name.clone()).collect();
+        video_button(&names, verb).map(|at| controls[at].clone())
+    };
+    let wanted = find(verb)?;
+    let tree = screen.tree(window).ok()?;
+    let button = tree.node_of(&wanted).and_then(|at| tree.element(at))?;
+    if let Err(why) = press(screen, window, button, alive) {
+        return Some(Err(why));
+    }
+    let changed = || {
+        let start = Instant::now();
+        while alive() && start.elapsed() < Duration::from_millis(2500) {
+            std::thread::sleep(Duration::from_millis(150));
+            // Hidden controls have neither button, which proves nothing.
+            if find(other).is_some() {
+                return true;
+            }
+        }
+        false
+    };
+    // The player may take the first click only as a wish to see its buttons.
+    if changed() || alive() && screen.activate(button, false) && changed() {
+        return Some(Ok(()));
+    }
+    Some(Err(if play { "it did not start playing" } else { "I pressed pause, but it is still playing" }))
+}
+
+/// Is this the one picked out of its list?
+fn is_selected(element: &IUIAutomationElement) -> bool {
+    let pattern =
+        unsafe { element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) };
+    pattern.is_ok_and(|p| unsafe { p.CurrentIsSelected() }.is_ok_and(|s| s.as_bool()))
+}
+
+/// Closes the tab in front of a browser window. `None`: its tabs cannot be read.
+pub fn close_front_tab(
+    screen: &platform::Screen,
+    window: platform::Window,
+    alive: &dyn Fn() -> bool,
+) -> Option<Result<(), &'static str>> {
+    if !app_win::exe_name(window).is_some_and(|exe| is_browser(&exe)) {
+        return None;
+    }
+    let tab = tabs(screen, window).into_iter().find(is_selected)?;
+    Some(shut(screen, window, &tab, alive))
+}
+
+/// Closes a tab that is already in front, and checks that there is one fewer.
+fn shut(
+    screen: &platform::Screen,
+    window: platform::Window,
+    tab: &IUIAutomationElement,
+    alive: &dyn Fn() -> bool,
+) -> Result<(), &'static str> {
+    let before = tabs(screen, window).len();
+    let closed = |limit: u64| {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(limit) {
+            std::thread::sleep(Duration::from_millis(100));
+            if tabs(screen, window).len() < before {
+                return true;
+            }
+        }
+        false
+    };
+    // Its own button, as a person would; else the shortcut.
+    let button = find_all(screen, tab, UIA_ButtonControlTypeId).pop();
+    let pressed = button.map(|b| press(screen, window, &b, alive));
+    if let Some(Err(why @ (drive::TAKEN | drive::STOPPED))) = pressed {
+        return Err(why);
+    }
+    if pressed.is_some_and(|p| p.is_ok()) && closed(1500) {
+        return Ok(());
+    }
+    if tabs(screen, window).len() == before && bring_front(window) {
+        platform::chord(&[VK_CONTROL.0, b'W' as u16]);
+    }
+    closed(2000).then_some(()).ok_or("the tab did not close")
+}
+
 /// Closes the tab showing `name`, and nothing else.
-pub fn close_site(screen: &platform::Screen, name: &str) -> Result<(), &'static str> {
+pub fn close_site(screen: &platform::Screen, name: &str, alive: &dyn Fn() -> bool) -> Result<(), &'static str> {
     let (window, tab) = site_tab(screen, name).or_else(|| find_tab(screen, name)).ok_or("there is no such tab open")?;
+    let label = name_of(&tab).to_lowercase();
     if !bring_front(window) || !choose(&tab) {
         return Err("I could not switch to that tab");
     }
     std::thread::sleep(Duration::from_millis(300));
     // Ctrl+W closes whatever is in front, so look before pressing it.
     let title = platform::title_of(window).to_lowercase();
-    if !in_front(window) || !title.contains(name) {
+    // A player's tab is named after its song, so the tab's own name will do as well.
+    let alike = title.chars().zip(label.chars()).take_while(|(a, b)| a == b).count();
+    if !in_front(window) || !(title.contains(name) || alike >= label.chars().count().clamp(1, 12)) {
         return Err("that tab did not come forward, so I left it");
     }
-    platform::chord(&[VK_CONTROL.0, b'W' as u16]);
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(2) {
-        std::thread::sleep(Duration::from_millis(100));
-        if platform::title_of(window).to_lowercase() != title {
-            return Ok(());
-        }
-    }
-    Err("the tab did not close")
+    shut(screen, window, &tab, alive)
 }
 
 // ---- media ----
@@ -1172,12 +1587,12 @@ pub fn media(what: Media) -> Result<String, &'static str> {
     if !done {
         return Err("the player did not respond");
     }
-    // Accepting the request is not the same as playing.
-    if what == Media::Play {
+    // Accepting the request is not the same as doing it.
+    if matches!(what, Media::Play | Media::Pause) {
         let start = Instant::now();
-        while !playing(session) {
+        while playing(session) != (what == Media::Play) {
             if start.elapsed() > Duration::from_secs(2) {
-                return Err("it did not start playing");
+                return Err(if what == Media::Play { "it did not start playing" } else { "it is still playing" });
             }
             std::thread::sleep(POLL);
         }
@@ -1688,7 +2103,7 @@ fn press(
         return Err("that window would not come forward");
     }
     let _through = platform::PassThrough::pill();
-    match drive::click(screen, window, Some(element), [0; 4], alive) {
+    match drive::click(screen, window, Some(element), [0; 4], false, alive) {
         Err(why) if why != drive::TAKEN && why != drive::STOPPED => {
             let invoked = unsafe {
                 element
@@ -2076,6 +2491,207 @@ mod tests {
         );
         assert_eq!(went.unwrap().0, opened);
         assert!(title.contains("YouTube") && title.contains("[InPrivate]"));
+    }
+
+    /// Shows a folder of its own in File Explorer, opens a folder in it with a double click
+    /// and closes it. Moves the mouse.
+    #[test]
+    #[ignore]
+    fn live_folder_window() {
+        platform::dpi_aware();
+        let screen = platform::Screen::new().unwrap();
+        let top = std::env::temp_dir().join(format!("theatr-folder-{}", std::process::id()));
+        for name in ["Galileo", "Kepler"] {
+            std::fs::create_dir_all(top.join(name)).unwrap();
+        }
+        let title = top.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(app_win::open(&top));
+        let start = Instant::now();
+        let window = loop {
+            std::thread::sleep(Duration::from_millis(300));
+            if let Some(w) = windows().into_iter().find(|w| w.title.starts_with(&title)) {
+                break w.window;
+            }
+            assert!(start.elapsed() < Duration::from_secs(8));
+        };
+        std::thread::sleep(Duration::from_secs(1));
+        let tree = screen.tree(window).unwrap();
+        let found = match tree.find("open the galileo folder") {
+            Some(crate::tree::Found::One(at)) => Some(tree.control(at)),
+            _ => None,
+        };
+        let none = selected(&screen, window).map(|(_, name)| name);
+        let item = element(&screen, window)
+            .map(|root| find_all(&screen, &root, UIA_ListItemControlTypeId))
+            .and_then(|all| all.into_iter().find(|e| name_of(e) == "Galileo"));
+        let chose = item.as_ref().is_some_and(choose);
+        std::thread::sleep(Duration::from_millis(300));
+        let one = selected(&screen, window).map(|(_, name)| name);
+        let folder = is_folder_window(window);
+        let shown = folder_shown(window);
+        bring_front(window);
+        let _ = unsafe { SetWindowPos(hwnd(window), Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE) };
+        std::thread::sleep(Duration::from_millis(300));
+        let view = in_view(window);
+        // With the agent's pointer on show: it must not be in the way of the click.
+        let _cursor = crate::cursor::Cursor::start();
+        std::thread::sleep(Duration::from_millis(200));
+        platform::watch_hands();
+        let pressed = item.as_ref().map(|e| drive::click(&screen, window, Some(e), [0; 4], true, &|| true));
+        let entered = opened(window, &view, &|| true) && platform::title_of(window).starts_with("Galileo");
+        println!("double click {pressed:?}; entered {entered}");
+        let inside = folder_shown(window);
+        println!("shows {shown:?}, then {inside:?}");
+        let _ = std::fs::write(top.join("Galileo").join("Notes.txt"), "words");
+        std::thread::sleep(Duration::from_millis(1200));
+        let picked = select_item(&screen, window, "notes");
+        println!("in front {}", in_front(window));
+        let focus = unsafe { screen.uia().GetFocusedElement() }.map(|e| unsafe {
+            (e.CurrentName().unwrap_or_default().to_string(), e.CurrentClassName().unwrap_or_default().to_string())
+        });
+        println!("keyboard at {focus:?}");
+        let copied = copy(window, false);
+        platform::chord(&[VK_CONTROL.0, b'V' as u16]);
+        let count = || std::fs::read_dir(top.join("Galileo")).unwrap().count();
+        let start = Instant::now();
+        while count() < 2 && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let files = count();
+        println!("picked {picked:?}, copied {copied:?}, files after pasting {files}");
+        unsafe { PostMessageW(Some(hwnd(window)), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+        let _ = std::fs::remove_dir_all(&top);
+        println!("folder window {folder}; found {found:?}; before {none:?}; chose {chose}; after {one:?}");
+        assert!(folder && found.is_some_and(|c| c.kind == "listitem" && c.name == "Galileo"));
+        assert_eq!(one, Ok("Galileo".to_string()));
+        assert!(entered);
+        assert_eq!((shown.is_some(), inside.is_some_and(|p| p.ends_with("Galileo"))), (true, true));
+        assert_eq!((picked, copied, files), (Ok("Notes.txt".to_string()), Ok(()), 2));
+    }
+
+    #[test]
+    fn the_videos_own_button() {
+        let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(video_button(&names(&["Home", "Pause (k)", "Mute (m)"]), "pause"), Some(1));
+        assert_eq!(video_button(&names(&["Pause keyboard shortcut k"]), "pause"), Some(0));
+        assert_eq!(video_button(&names(&["Play", "Play all", "Play (k)"]), "play"), Some(2));
+        assert_eq!(video_button(&names(&["Pause for thought", "Play"]), "pause"), None);
+    }
+
+    /// Plays a video, silent, in a browser of its own, pauses it, plays it and closes it.
+    #[test]
+    #[ignore]
+    fn live_video_pauses() {
+        platform::dpi_aware();
+        let (_, browser) = default_browser().unwrap();
+        let profile = std::env::temp_dir().join(format!("theatr-browser-{}", std::process::id()));
+        let before: Vec<_> = windows().iter().map(|w| w.window).collect();
+        let mut child = std::process::Command::new(browser)
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .args([
+                "--mute-audio",
+                "--guest",
+                "--no-first-run",
+                "--autoplay-policy=no-user-gesture-required",
+                "--new-window",
+            ])
+            .arg("https://www.youtube.com/watch?v=aqz-KE-bpKQ")
+            .arg("data:text/html,<title>Zebra Crossing Plans</title>")
+            .spawn()
+            .unwrap();
+        let screen = platform::Screen::new().unwrap();
+        let start = Instant::now();
+        let mut done = Vec::new();
+        let mut seen = Vec::new();
+        let mut closed = None;
+        let mut steady = 0;
+        while done.is_empty() && start.elapsed() < Duration::from_secs(40) {
+            std::thread::sleep(Duration::from_secs(1));
+            let own = windows().into_iter().find(|w| !before.contains(&w.window) && w.title.contains("YouTube"));
+            let Some(own) = own else { continue };
+            // A page that is wholly covered is not drawn, nor described.
+            if !in_front(own.window) {
+                bring_front(own.window);
+                let how = SWP_NOMOVE | SWP_NOSIZE;
+                let _ = unsafe { SetWindowPos(hwnd(own.window), Some(HWND_TOPMOST), 0, 0, 0, 0, how) };
+                continue;
+            }
+            // A new browser loads the page twice: wait until the video has played for a while.
+            steady = if sessions().iter().any(playing) { steady + 1 } else { 0 };
+            if steady < 7 {
+                continue;
+            }
+            let controls = screen.controls(own.window, 600).unwrap_or_default();
+            seen = controls.into_iter().map(|c| c.name).collect();
+            if let Some(paused) = page_player(&screen, own.window, false, &|| true) {
+                done.push(paused);
+                std::thread::sleep(Duration::from_secs(1));
+                done.push(page_player(&screen, own.window, true, &|| true).unwrap_or(Err("no play button")));
+                let count = tabs(&screen, own.window).len();
+                std::thread::sleep(Duration::from_millis(300));
+                closed =
+                    Some((close_site(&screen, "zebra crossing", &|| true), count, tabs(&screen, own.window).len()));
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        std::thread::sleep(Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&profile);
+        if done.is_empty() {
+            println!("on the page: {seen:?}");
+        }
+        println!("paused, played: {done:?}; closed the named tab: {closed:?}");
+        assert_eq!(done, [Ok(()), Ok(())]);
+        assert_eq!(closed, Some((Ok(()), 2, 1)));
+    }
+
+    /// Puts two folder windows of its own side by side and closes them.
+    #[test]
+    #[ignore]
+    fn live_split() {
+        platform::dpi_aware();
+        let _screen = platform::Screen::new().unwrap();
+        let top = std::env::temp_dir().join(format!("theatr-split-{}", std::process::id()));
+        let mut own = Vec::new();
+        for name in ["Halley", "Encke"] {
+            std::fs::create_dir_all(top.join(name)).unwrap();
+            assert!(app_win::open(top.join(name)));
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(8) {
+                std::thread::sleep(Duration::from_millis(300));
+                if let Some(w) = windows().into_iter().find(|w| w.title.starts_with(name)) {
+                    own.push(w.window);
+                    break;
+                }
+            }
+        }
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd(own[0]), MONITOR_DEFAULTTONEAREST), &mut info) };
+        act(Verb::Maximize, own[0]);
+        std::thread::sleep(Duration::from_millis(500));
+        let done: Vec<_> = own.iter().zip([true, false]).map(|(w, left)| halve(*w, left, info.rcWork)).collect();
+        let seen: Vec<_> =
+            own.iter().filter_map(|w| seen_rect(*w)).map(|r| [r.left, r.top, r.right, r.bottom]).collect();
+        for w in &own {
+            act(Verb::Close, *w);
+        }
+        std::thread::sleep(Duration::from_millis(700));
+        let _ = std::fs::remove_dir_all(&top);
+        println!("screen {:?}; done {done:?}; at {seen:?}", info.rcWork);
+        assert_eq!(done, [Ok(()), Ok(())]);
+    }
+
+    /// Turns the brightness down by ten and back to where it was.
+    #[test]
+    #[ignore]
+    fn live_brightness() {
+        let _screen = platform::Screen::new().unwrap();
+        let was = brightness(&Volume::Up(0)).unwrap();
+        let lower = brightness(&Volume::Down(10));
+        let back = brightness(&Volume::Set(was));
+        println!("was {was}, lower {lower:?}, back {back:?}");
+        assert!(lower.is_ok_and(|l| l < was) && back == Ok(was));
     }
 
     /// Reads the apps on this computer and starts none.

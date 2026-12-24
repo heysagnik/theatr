@@ -60,9 +60,9 @@ fn interrupted(keep: &dyn Fn() -> bool) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// How long a move of this many pixels takes, in ms.
+/// How long a move of this many pixels takes, in ms: long enough to be followed by eye.
 fn duration(distance: f64) -> u64 {
-    (120.0 + distance / 10.0).min(250.0) as u64
+    (250.0 + distance / 4.0).min(550.0) as u64
 }
 
 /// Where the pointer is, `t` (0 to 1) of the way along, slowing at the end.
@@ -82,6 +82,7 @@ pub fn glide(to: (i32, i32), keep: &dyn Fn() -> bool) -> Result<(), &'static str
     interrupted(keep)?;
     let from = platform::cursor();
     let time = duration(((to.0 - from.0) as f64).hypot((to.1 - from.1) as f64)) as f64;
+    crate::cursor::lead(from, to, time as u64);
     let start = Instant::now();
     loop {
         let t = start.elapsed().as_millis() as f64 / time;
@@ -110,6 +111,12 @@ fn offscreen(element: &IUIAutomationElement) -> bool {
 
 fn centre(r: [i32; 4]) -> (i32, i32) {
     ((r[0] + r[2]) / 2, (r[1] + r[3]) / 2)
+}
+
+/// Near the left end of a row, past its icon.
+fn row_start(r: [i32; 4]) -> (i32, i32) {
+    let (width, height) = (r[2] - r[0], r[3] - r[1]);
+    (r[0] + (height * 2).min(width / 2), (r[1] + r[3]) / 2)
 }
 
 fn within(r: [i32; 4], (x, y): (i32, i32)) -> bool {
@@ -161,12 +168,13 @@ fn bring_into_view(
 /// Travels to the target and clicks it. The element under the point is checked just
 /// before pressing; if it is something else, the target is found once more, else
 /// nothing is pressed. Without an element (found in a picture), the window itself
-/// must be on top there.
+/// must be on top there. `twice` is a double click.
 pub fn click(
     screen: &Screen,
     window: Window,
     element: Option<&IUIAutomationElement>,
     rect: [i32; 4],
+    twice: bool,
     keep: &dyn Fn() -> bool,
 ) -> Result<(), &'static str> {
     let mut rect = match element {
@@ -174,14 +182,26 @@ pub fn click(
         None => rect,
     };
     for attempt in 0..2 {
-        let point = centre(rect);
+        let hit = |p: (i32, i32)| platform::on_top(window, p) && element.is_none_or(|e| screen.hits(e, p));
+        // In a wide row, as in a folder's details, only the name at its start may count.
+        let point = [centre(rect), row_start(rect)].into_iter().find(|&p| hit(p)).unwrap_or(centre(rect));
         glide(point, keep)?;
-        let there = platform::on_top(window, point) && element.is_none_or(|e| screen.hits(e, point));
+        let there = hit(point);
         if there {
             interrupted(keep)?;
             platform::click(point.0, point.1);
+            if twice {
+                std::thread::sleep(Duration::from_millis(60));
+                platform::click(point.0, point.1);
+            }
             return Ok(());
         }
+        #[cfg(test)]
+        println!(
+            "    not there: {point:?} of {rect:?}, window on top {}, found {}",
+            platform::on_top(window, point),
+            platform::what_is_at(point)
+        );
         let Some(element) = element.filter(|_| attempt == 0) else { break };
         // A page still settling moves things: look again.
         std::thread::sleep(Duration::from_millis(150));
@@ -222,9 +242,15 @@ mod tests {
     }
 
     #[test]
+    fn a_wide_row_is_pressed_on_its_name() {
+        assert_eq!(row_start([257, 210, 1004, 241]), (319, 225));
+        assert_eq!(row_start([0, 0, 40, 40]), (20, 20));
+    }
+
+    #[test]
     fn quick_eased_and_ends_on_the_target() {
-        assert_eq!(duration(0.0), 120);
-        assert_eq!(duration(3000.0), 250);
+        assert_eq!(duration(0.0), 250);
+        assert_eq!(duration(3000.0), 550);
         let (from, to) = ((0, 0), (1000, -500));
         assert_eq!(along(from, to, 0.0), from);
         assert_eq!(along(from, to, 1.0), to);

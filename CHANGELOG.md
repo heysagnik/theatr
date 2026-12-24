@@ -11,6 +11,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com), and versions 
 - Drive mode: the pointer visibly moves, clicks, scrolls and types.
 - Reading the picture when a window has no usable accessibility tree.
 - "Check for updates" in Settings.
+- Split screen: "split the screen", "open Notepad in split screen".
+- Making files and folders, opening files to edit, and copying a file by its name.
+- Screen brightness: "increase the brightness", "set the brightness to 70 percent".
 
 ### Changed
 - Setup is one screen with one button.
@@ -19,6 +22,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com), and versions 
 - One local model, LFM3-VL-2B, replaces two.
 
 ### Fixed
+- Drive mode can be seen: the blue pointer goes along with the mouse, at a speed the eye can follow.
+- Files and folders open in File Explorer, with "open it" and "double click" as well as by name.
+- "Pause" pauses the video in front rather than another tab's player.
+- "Close the Spotify tab" closes that tab, and closing a tab is checked before it says so.
 - No terminal window opens beside setup.
 - Theatr opened by its installer can use linked folders.
 - Sites and searches stay in the private window while you browse privately.

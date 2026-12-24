@@ -18,7 +18,7 @@ use crate::planner::{self, Action, Command};
 use crate::platform::{self, Control, Screen, Window};
 use crate::tree::{Found, Tree};
 use crate::vision::Vision;
-use crate::{app_win, config, desktop, dictation, ears, models, route};
+use crate::{app_win, config, desktop, dictation, ears, files, models, route};
 use crate::{harness, logs};
 
 mod assist;
@@ -94,6 +94,7 @@ struct Here {
     window: Window,
     command: Command,
     seen: Option<Vec<u8>>, // pixels of a target found in a screenshot
+    opens: bool,           // a file or folder to open, with a double click
 }
 
 enum Work {
@@ -471,7 +472,7 @@ impl Agent {
             if let Some(goal) = self.memory.answer(&words, ANSWER_WAIT) {
                 let work = match (goal.direct, &goal.chosen, self.view(ticket).0) {
                     (true, Some(chosen), Some(window)) => {
-                        Work::Here(Here { window, command: click(chosen.clone()), seen: None })
+                        Work::Here(Here { window, command: click(chosen.clone()), seen: None, opens: false })
                     }
                     _ => Work::Task(goal),
                 };
@@ -637,7 +638,7 @@ impl Agent {
         may_look: &dyn Fn() -> bool,
     ) -> Worked {
         let start = Instant::now();
-        let choice = match plan(&self.brain, self.options.anywhere, tree, words) {
+        let choice = match plan(&self.brain, self.options.anywhere, tree, &intent::undoubled(words)) {
             Ok(choice) => choice,
             Err(e) => {
                 self.log("error", json!({"planner": e.to_string()}));
@@ -676,7 +677,10 @@ impl Agent {
                 }
                 return Worked::Asked;
             }
-            return Worked::Do(Here { window, command, seen: None });
+            // In a folder one click only selects: to open, it takes two.
+            let item = command.target.as_ref().is_some_and(|t| t.kind == "listitem");
+            let opens = item && intent::opens(words) && desktop::is_folder_window(window);
+            return Worked::Do(Here { window, command, seen: None, opens });
         }
         // Nothing in the tree fits: look at the window, once the sentence is over.
         // Which is third, or the one in the sidebar, is not read off a picture's one box.
@@ -714,7 +718,9 @@ impl Agent {
             });
             under.is_none_or(|name| planner::mentions(words, &name) && named_apart(tree, words, &name))
         });
-        found.map_or(Worked::Nothing, |f| Worked::Do(Here { window, command: f.command, seen: Some(f.pixels) }))
+        found.map_or(Worked::Nothing, |f| {
+            Worked::Do(Here { window, command: f.command, seen: Some(f.pixels), opens: false })
+        })
     }
 
     // ------------------------------------------------------------------ execute
@@ -898,6 +904,10 @@ impl Agent {
         let elsewhere = matches!(
             step,
             Step::Open(_)
+                | Step::OpenSelected
+                | Step::Split(_)
+                | Step::Create { .. }
+                | Step::EditFile(_)
                 | Step::PlayMusic(_)
                 | Step::Play(_)
                 | Step::Playlist(_)
@@ -936,12 +946,21 @@ impl Agent {
             }
         }
         Ok(Some(match step {
+            Step::Brightness(change) => format!("Brightness {}%", desktop::brightness(change)?),
             Step::Volume(change) => {
                 let now = desktop::volume(change)?;
                 match change {
                     Volume::Mute => "Muted".to_string(),
                     _ => format!("Volume {now}%"),
                 }
+            }
+            Step::Media(Media::Play)
+                if front()
+                    .ok()
+                    .and_then(|w| desktop::page_player(screen, w, true, alive))
+                    .is_some_and(|done| done.is_ok()) =>
+            {
+                "Playing the video".to_string()
             }
             Step::Media(Media::Play) => match desktop::media(Media::Play) {
                 Ok(title) => format!("Playing {title}"),
@@ -957,6 +976,13 @@ impl Agent {
             Step::Play(query) => return self.play(query.as_deref(), patience, alive, screen, cursor, field),
             Step::Dismiss => self.dismiss(alive, screen, cursor, field)?,
             Step::Media(what) => {
+                if *what == Media::Pause {
+                    let page = front().ok().and_then(|w| desktop::page_player(screen, w, false, alive));
+                    if let Some(done) = page {
+                        done?;
+                        return Ok(Some("Paused the video".into()));
+                    }
+                }
                 let title = desktop::media(*what)?;
                 if *what == Media::Pause {
                     format!("Paused {title}")
@@ -968,7 +994,7 @@ impl Agent {
             Step::Playlist(which) => format!("Playing {}", desktop::play_playlist(screen, which, alive)?),
             Step::Sound { on, tab } => desktop::page_sound(screen, front()?, *on, *tab, alive)?,
             Step::CloseSite(name) => {
-                desktop::close_site(screen, name)?;
+                desktop::close_site(screen, name, alive)?;
                 format!("Closed the {name} tab")
             }
             Step::Assist(task) => return self.assist(task, alive, screen),
@@ -1079,6 +1105,60 @@ impl Agent {
                 }
                 format!("Opened {name}")
             }
+            Step::Split(names) => desktop::split(screen, names, front().ok(), alive)?,
+            Step::Create { name, ending, place } => {
+                let dir = match place {
+                    Some(place) => app_win::known_folder(*place),
+                    None => match front().ok().filter(|w| desktop::is_folder_window(*w)) {
+                        Some(window) => Some(desktop::folder_shown(window).ok_or("I cannot make files in this view")?),
+                        None => app_win::known_folder(app_win::Known::Desktop),
+                    },
+                };
+                let dir = dir.ok_or("I could not find that folder")?;
+                let made = files::create(&dir, name.as_deref(), ending)?;
+                let title = made.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let place = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                // A file is made to be written in; a folder is shown where it is.
+                if ending.is_empty() {
+                    app_win::reveal(&made);
+                } else if !files::edit(&made) {
+                    return Err("I made the file but could not open it");
+                }
+                format!("Made {title} in {place}")
+            }
+            Step::EditFile(name) => {
+                let shown = front().ok().and_then(desktop::folder_shown);
+                let path = files::find(name, false, shown.as_deref())
+                    .ok_or("I could not find that file. Open its folder, then ask again")?;
+                if !files::edit(&path) {
+                    return Err("I could not open that file");
+                }
+                format!("Opened {}", path.file_name().unwrap_or_default().to_string_lossy())
+            }
+            Step::CopyFile { name, cut } => {
+                let window = front()?;
+                if !desktop::is_folder_window(window) {
+                    return Err("open its folder first, then ask again");
+                }
+                let title = desktop::select_item(screen, window, name)?;
+                desktop::copy(window, *cut)?;
+                format!("{} {title}", if *cut { "Cut" } else { "Copied" })
+            }
+            Step::OpenSelected => {
+                let window = front()?;
+                if !desktop::is_folder_window(window) {
+                    return Err("say the name of what to open");
+                }
+                let (item, name) = desktop::selected(screen, window)?;
+                desktop::bring_front(window);
+                let in_view = desktop::in_view(window);
+                let _through = platform::PassThrough::pill();
+                drive::click(screen, window, Some(&item), [0; 4], true, alive)?;
+                if !desktop::opened(window, &in_view, alive) {
+                    return Err("I double-clicked it, but it did not open");
+                }
+                format!("Opened {name}")
+            }
             Step::Open(name) if name == "private window" => desktop::open_private(alive)?.to_string(),
             Step::Open(name) | Step::Window(Verb::Restore | Verb::Focus, Who::App(name)) => {
                 match desktop::open_named(screen, name, alive) {
@@ -1088,6 +1168,20 @@ impl Agent {
                         let said = format!("open {name}");
                         // Nothing is called that. An app that sounds like it was probably
                         // misheard, unless the screen shows something of that very name.
+                        let on_screen = || {
+                            let tree = front().and_then(|w| screen.tree(w).map_err(|_| "")).unwrap_or_default();
+                            !matches!(tree.find(&said), None | Some(Found::Missing))
+                        };
+                        let shown = front().ok().and_then(desktop::folder_shown);
+                        let kept = files::find(name, true, shown.as_deref())
+                            .or_else(|| files::find(name, false, shown.as_deref()).filter(|_| name.ends_with(" file")));
+                        if let Some(path) = kept.filter(|_| !on_screen()) {
+                            let title = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                            if !(if path.is_dir() { app_win::open(&path) } else { files::edit(&path) }) {
+                                return Err("I could not open that");
+                            }
+                            return Ok(Some(format!("Opened {title}")));
+                        }
                         let shown = || {
                             let controls =
                                 front().and_then(|w| screen.controls(w, 500).map_err(|_| "")).unwrap_or_default();
@@ -1186,6 +1280,13 @@ impl Agent {
                 desktop::lock()?;
                 "Locked".to_string()
             }
+            // Not an app here but a site: "close Spotify" is then its tab.
+            Step::Window(Verb::Close, Who::App(name))
+                if desktop::find_app(name).is_none() && desktop::is_site(name) =>
+            {
+                desktop::close_site(screen, name, alive)?;
+                format!("Closed the {name} tab")
+            }
             Step::Window(verb, who) => {
                 if *verb == Verb::Close {
                     // Closing can lose work, so it is held like a risky button.
@@ -1262,6 +1363,16 @@ impl Agent {
             Step::Keys(name, keys) => {
                 let window = front()?;
                 desktop::bring_front(window);
+                if ["copy", "cut"].contains(name) {
+                    desktop::copy(window, *name == "cut")?;
+                    return Ok(Some(if *name == "cut" { "Cut" } else { "Copied" }.into()));
+                }
+                if *name == "close tab" {
+                    if let Some(done) = desktop::close_front_tab(screen, window, alive) {
+                        done?;
+                        return Ok(Some("Closed the tab".into()));
+                    }
+                }
                 // Without a text box these would delete whatever is selected instead.
                 if ["clear text", "delete text"].contains(name) && !screen.typing() {
                     if let Some((_, box_)) = field.as_ref().filter(|(w, _)| *w == window) {
@@ -1393,7 +1504,13 @@ impl Agent {
     ) -> std::result::Result<String, &'static str> {
         let target = tree.control(at);
         let name = target.name.clone();
-        self.carry_out(Here { window, command: click(target), seen: None }, alive, screen, cursor, field)?;
+        self.carry_out(
+            Here { window, command: click(target), seen: None, opens: false },
+            alive,
+            screen,
+            cursor,
+            field,
+        )?;
         Ok(format!("Pressed {name}"))
     }
 
@@ -1411,7 +1528,7 @@ impl Agent {
         match &closer {
             Some(button) => {
                 let command = click(button.clone());
-                self.perform(&Here { window, command, seen: None }, alive, screen, cursor, field)?;
+                self.perform(&Here { window, command, seen: None, opens: false }, alive, screen, cursor, field)?;
             }
             None => {
                 desktop::bring_front(window);
@@ -1517,7 +1634,7 @@ impl Agent {
         } else {
             let _through = platform::PassThrough::pill();
             desktop::bring_front(window);
-            self.drive_to(window, &target, true, screen, alive)?;
+            self.drive_to(window, &target, true, false, screen, alive)?;
             std::thread::sleep(Duration::from_millis(80));
             if !screen.typing() {
                 return Err("the search box did not open");
@@ -1608,11 +1725,19 @@ impl Agent {
         cursor: &Cursor,
         field: &mut Field,
     ) -> Outcome {
+        let in_view = desktop::in_view(plan.window);
         let (how, before) = self.perform(plan, alive, screen, cursor, field)?;
         self.log("done", json!({"dry_run": self.options.dry_run, "how": how}));
         let (Some(before), Some(target), Action::Click) = (before, &plan.command.target, &plan.command.action) else {
             return Ok(());
         };
+        if plan.opens {
+            if !desktop::opened(plan.window, &in_view, alive) {
+                return Err("I double-clicked it, but it did not open");
+            }
+            self.log("verified", json!({"seen": "it opened"}));
+            return Ok(());
+        }
         // A text box only takes the keyboard: nothing on screen need change.
         if target.kind == "textbox" || plan.seen.is_some() {
             return Ok(());
@@ -1643,6 +1768,7 @@ impl Agent {
         window: Window,
         target: &Control,
         listed: bool, // false: found in a picture, so there is no element
+        twice: bool,
         screen: &Screen,
         alive: &dyn Fn() -> bool,
     ) -> std::result::Result<(&'static str, Option<Tree>), &'static str> {
@@ -1652,9 +1778,9 @@ impl Agent {
             None if listed => return Err("I could not read the window"),
             None => None,
         };
-        match drive::click(screen, window, element, target.rect, alive) {
+        match drive::click(screen, window, element, target.rect, twice, alive) {
             Ok(()) => Ok(("pointer", tree)),
-            Err(why) if why != drive::TAKEN && why != drive::STOPPED => {
+            Err(why) if !twice && why != drive::TAKEN && why != drive::STOPPED => {
                 if element.is_some_and(|e| screen.activate(e, target.kind == "textbox")) {
                     Ok(("accessibility", tree))
                 } else {
@@ -1698,9 +1824,9 @@ impl Agent {
         }
         let listed = plan.seen.is_none();
         Ok(match (action, target) {
-            (Action::Click, Some(t)) => self.drive_to(plan.window, t, listed, screen, alive)?,
+            (Action::Click, Some(t)) => self.drive_to(plan.window, t, listed, plan.opens, screen, alive)?,
             (Action::Type(text), Some(t)) => {
-                let (how, _) = self.drive_to(plan.window, t, listed, screen, alive)?;
+                let (how, _) = self.drive_to(plan.window, t, listed, false, screen, alive)?;
                 std::thread::sleep(Duration::from_millis(80));
                 if !screen.typing() {
                     return Err("that box did not take the keyboard");
@@ -1776,6 +1902,7 @@ fn take_back(held: &str, typed: &str) -> Option<(String, usize)> {
 fn doing(step: &Step) -> String {
     match step {
         Step::Volume(_) => "Changing the volume".into(),
+        Step::Brightness(_) => "Changing the brightness".into(),
         Step::Media(Media::Pause) => "Pausing".into(),
         Step::Media(Media::Next) => "Next track".into(),
         Step::Media(Media::Previous) => "Previous track".into(),
@@ -1798,6 +1925,11 @@ fn doing(step: &Step) -> String {
             Task::Time | Task::Date | Task::Sum(_) | Task::Question(_) => "Thinking".into(),
         },
         Step::Open(name) => format!("Opening {name}"),
+        Step::OpenSelected => "Opening it".into(),
+        Step::Split(_) => "Splitting the screen".into(),
+        Step::Create { ending, .. } => if ending.is_empty() { "Making a folder" } else { "Making a file" }.into(),
+        Step::EditFile(name) => format!("Opening {name}"),
+        Step::CopyFile { name, cut } => format!("{} {name}", if *cut { "Cutting" } else { "Copying" }),
         Step::Search(query) | Step::SearchWeb(query) => format!("Searching for {query}"),
         Step::SearchSite { site, query } => format!("Searching {site} for {query}"),
         Step::Type(_) => "Typing".into(),

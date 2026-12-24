@@ -17,6 +17,7 @@ mod e2e;
 mod ears;
 #[cfg(test)]
 mod fence;
+mod files;
 mod glass;
 mod harness;
 mod icon;

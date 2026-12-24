@@ -511,6 +511,7 @@ fn borne_out(step: &Step, said: &Said) -> bool {
             any("play listen put hear music song something some playlist watch start want nice")
         }
         Step::Volume(_) => any("volume sound loud louder quiet quieter softer soft hear deafening noisy up down"),
+        Step::Brightness(_) => any("brightness brighter brighten bright dim dimmer dark darker darken"),
         // The words for this very thing, not merely words about windows.
         Step::Window(Verb::Minimize, _) => {
             any("minimize minimise minimized hide away out way face down small smaller shrink \
@@ -536,7 +537,7 @@ fn clashes(first: &Step, next: &Step) -> bool {
     match (first, next) {
         (Message { send: true, .. } | Send, Send | Message { .. }) => true,
         (Keys("delete word" | "clear text" | "delete text", _), Send) => true,
-        (Volume(_), Volume(_)) | (Media(_), Media(_)) => true,
+        (Volume(_), Volume(_)) | (Brightness(_), Brightness(_)) | (Media(_), Media(_)) => true,
         (Window(_, a), Window(_, b)) => a == b,
         (Keys(a, _), Keys(b, _)) => [("go back", "go forward"), ("full screen", "exit full screen")]
             .iter()
@@ -945,6 +946,10 @@ fn window(how: &str, what: &str, said: &Said) -> Option<Step> {
 }
 
 fn volume(by: i64, said: &Said) -> Option<Step> {
+    // The sound must not change for words about the screen.
+    if said.has(&["brightness", "brighter", "bright", "dim", "dimmer", "darker"]) {
+        return None;
+    }
     let text = said.text.to_lowercase().replace('’', "'");
     let quiet = text.contains("can't hear")
         || text.contains("cannot hear")

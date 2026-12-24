@@ -9,7 +9,7 @@ Speech recognition and the language model run on your own machine.
 ## What it does
 
 - **Controls apps and websites:** "open the first result", "close the pop-up", "play episode one"
-- **Handles Windows:** apps, tabs, windows, volume, folders and timers
+- **Handles Windows:** apps, tabs, windows, volume, brightness, folders and timers
 - **Writes for you:** dictation, "write an email to…", "make this shorter"
 - **Asks first:** it waits before it deletes, sends or pays, and stops when you move the mouse
 

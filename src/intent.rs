@@ -129,6 +129,8 @@ pub(crate) fn playlist(said: &[&str]) -> Option<Step> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
     Volume(Volume),
+    /// The screen's brightness, by the same steps as the volume.
+    Brightness(Volume),
     /// The track that is already loaded, in whatever is playing.
     Media(Media),
     /// Play on Spotify: only when Spotify was said.
@@ -152,6 +154,23 @@ pub enum Step {
     Playlist(Which),
     /// An app, a website or "browser", by name; lower case, no filler.
     Open(String),
+    /// "open it", "double click": what is selected in File Explorer.
+    OpenSelected,
+    /// Two windows side by side: these apps, or with fewer, what is already there.
+    Split(Vec<String>),
+    /// "create a folder called x": an ending of "" is a folder.
+    Create {
+        name: Option<String>,
+        ending: &'static str,
+        place: Option<crate::app_win::Known>,
+    },
+    /// "edit the notes file"
+    EditFile(String),
+    /// "copy the notes file": the item of that name in the folder in front.
+    CopyFile {
+        name: String,
+        cut: bool,
+    },
     /// "search for x": the window's own search box if it has one, else the web.
     Search(String),
     /// "google x", "search the web for x": always the web.
@@ -257,6 +276,34 @@ pub fn unnamed(words: &str) -> &str {
     }
 }
 
+fn words_only(text: &str) -> Vec<&str> {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !FILLER.contains(w)).collect()
+}
+
+/// "open x", "double click x": x is to be opened, where "click x" and "select x" only pick it.
+pub fn opens(words: &str) -> bool {
+    let line = words.to_lowercase();
+    let all = words_only(&line);
+    matches!(strip_leads(&all), ["open", _, ..] | ["double", "click" | "tap", ..] | ["go", "into" | "inside", ..])
+}
+
+/// "double click to open the x" as the search for a thing on screen reads it: "open the x".
+pub fn undoubled(words: &str) -> String {
+    let line = words.to_lowercase();
+    let all = words_only(&line);
+    match strip_leads(&all) {
+        ["double", "click" | "tap", "to", "open", rest @ ..]
+        | ["double", "click" | "tap", "on", rest @ ..]
+        | ["double", "click" | "tap", rest @ ..]
+        | ["go", "into" | "inside", rest @ ..]
+            if !rest.is_empty() =>
+        {
+            format!("open {}", rest.join(" "))
+        }
+        _ => words.to_string(),
+    }
+}
+
 /// Did the person correct themselves part way? The grammar would act on the wrong half,
 /// so the model reads it, as it was said.
 pub fn corrects(words: &str) -> bool {
@@ -272,6 +319,11 @@ pub fn corrects(words: &str) -> bool {
     {
         return false;
     }
+    // "Uh, no, open the folder": a new request, with nothing before it to take back.
+    let line = match line.split_once("no,") {
+        Some((before, rest)) if strip_leads(&words_only(before)).is_empty() => rest.to_string(),
+        _ => line.clone(),
+    };
     let flat = format!(" {} ", all.join(" "));
     ["actually no", "no wait", "wait no", "i mean", "i meant", "scratch that"]
         .iter()
@@ -305,12 +357,14 @@ pub fn follow_up(words: &str, last: &[Step]) -> Option<Vec<Step>> {
             Step::Volume(Volume::Up(_)) => Step::Volume(Volume::Down(5)),
             Step::Volume(Volume::Down(_)) => Step::Volume(Volume::Up(5)),
             Step::Volume(Volume::Set(_)) => Step::Volume(Volume::Down(5)),
+            Step::Brightness(Volume::Down(_)) => Step::Brightness(Volume::Up(5)),
+            Step::Brightness(_) => Step::Brightness(Volume::Down(5)),
             _ => return None,
         })
     };
     let repeats = |step: &&Step| match step {
         // Never close or delete a second thing on a vague word.
-        Step::Volume(_) | Step::Media(Media::Next | Media::Previous) => true,
+        Step::Volume(_) | Step::Brightness(_) | Step::Media(Media::Next | Media::Previous) => true,
         Step::Keys(name, _) => [
             "undo",
             "redo",
@@ -431,7 +485,13 @@ pub fn patience(words: &str) -> u32 {
         Some([Step::Snap { .. } | Step::Screenshot | Step::Lock]) => 200,
         // Names and searches often go on after a breath; these do not.
         Some(
-            [Step::Volume(_) | Step::Media(_) | Step::Keys(..) | Step::Dismiss | Step::Backspace(_) | Step::Window(..)],
+            [Step::Volume(_)
+            | Step::Brightness(_)
+            | Step::Media(_)
+            | Step::Keys(..)
+            | Step::Dismiss
+            | Step::Backspace(_)
+            | Step::Window(..)],
         ) => 200,
         _ => 320,
     }
@@ -514,6 +574,10 @@ const VERBS: &[&str] = &[
     "answer",
     "scroll",
     "volume",
+    "brightness",
+    "split",
+    "brighten",
+    "dim",
     "increase",
     "decrease",
     "raise",
@@ -641,6 +705,8 @@ fn same<'a>(said: &[&'a str]) -> Vec<&'a str> {
 
 /// Ways of asking that say nothing about what is asked.
 const LEADS: &[&str] = &[
+    "no",
+    "nope",
     "can you",
     "could you",
     "would you",
@@ -772,6 +838,33 @@ fn clause(words: &str, tokens: &[Token]) -> Vec<Step> {
             return Vec::new();
         }
         return vec![Step::Type(text)];
+    }
+    if matches!(
+        said,
+        ["open", "it" | "this" | "that"]
+            | ["open", "this" | "that" | "the", "folder" | "file"]
+            | ["open", "the", "selected", "folder" | "file" | "item" | "one"]
+            | ["double", "click" | "tap"]
+            | ["double", "click" | "tap", "it" | "this" | "that"]
+            | ["double", "click" | "tap", "on", "it" | "this" | "that"]
+    ) {
+        return vec![Step::OpenSelected];
+    }
+    let heard: Vec<&str> = rest[..said.len()].iter().map(|t| &words[t.start..t.end]).collect();
+    if let Some(step) = split(said).or_else(|| crate::files::parse(said, &heard)) {
+        return vec![step];
+    }
+    if let [verb @ ("copy" | "cut"), name @ .., "file" | "folder"] = said {
+        let name: Vec<&str> = name.iter().copied().filter(|w| !["the", "my"].contains(w)).collect();
+        if !name.is_empty() && !["this", "that", "selected"].contains(&name[0]) {
+            return vec![Step::CopyFile { name: name.join(" "), cut: *verb == "cut" }];
+        }
+    }
+    if let ["copy", "everything" | "all"] | ["copy", "all", "the", "text"] | ["copy", "all", "text"] = said {
+        return vec![Step::Keys("select all", &[CTRL, 0x41]), Step::Keys("copy", &[CTRL, 0x43])];
+    }
+    if let ["copy", "paste"] | ["copy", "and", "paste"] | ["copy", "and", "paste", "it" | "this" | "that"] = said {
+        return vec![Step::Keys("copy", &[CTRL, 0x43]), Step::Keys("paste", &[CTRL, 0x56])];
     }
     if let Some(asked) = about_screen(words, &rest[..said.len()]) {
         return vec![Step::Ask(asked)];
@@ -928,8 +1021,36 @@ pub(crate) fn web_only(name: &str) -> bool {
 /// "close YouTube", "close the Spotify tab": that tab, not the browser.
 fn close_site(said: &[&str]) -> Option<Step> {
     let ["close", rest @ ..] = said else { return None };
-    let rest: Vec<&str> = rest.iter().copied().filter(|w| !["the", "my", "this", "that"].contains(w)).collect();
+    let rest: Vec<&str> =
+        rest.iter().copied().filter(|w| !["the", "my", "this", "that", "a", "an"].contains(w)).collect();
+    // Words that say which tab only as "the one in front".
+    const FRONT: &[&str] = &[
+        "current",
+        "active",
+        "open",
+        "opened",
+        "browser",
+        "chrome",
+        "edge",
+        "firefox",
+        "brave",
+        "incognito",
+        "private",
+        "it",
+        "one",
+        "new",
+        "same",
+        "whole",
+        "last",
+        "popup",
+        "pop-up",
+        "dialog",
+    ];
     let (name, tab) = match rest.as_slice() {
+        // A tab called by its name: never the one that happens to be in front.
+        [name @ .., "tab"] if !name.is_empty() && !name.iter().any(|w| FRONT.contains(w)) => {
+            return Some(Step::CloseSite(app_name(name)));
+        }
         [name @ .., "tab" | "page"] => (app_name(name), true),
         name => (app_name(name), false),
     };
@@ -1021,6 +1142,9 @@ fn command(said: &[&str]) -> Option<Vec<Step>> {
     }
     if let Some(step) = sound(said).or_else(|| close_site(said)) {
         return one(step);
+    }
+    if let Some(change) = brightness(said) {
+        return one(Step::Brightness(change));
     }
     if let Some(volume) = volume(said) {
         return one(Step::Volume(volume));
@@ -1281,6 +1405,60 @@ fn item(said: &[&str]) -> Option<Step> {
         _ => return None,
     };
     Some(Step::Item { n, kind })
+}
+
+/// "split the screen", "open chrome and notepad in split screen", "open x side by side".
+fn split(said: &[&str]) -> Option<Step> {
+    let core: Vec<&str> = said.iter().copied().filter(|w| !["the", "a", "my", "this", "it"].contains(w)).collect();
+    let names: &[&str] = match core.as_slice() {
+        ["split"]
+        | ["split", "screen" | "screens" | "window" | "windows" | "mode" | "view"]
+        | ["open" | "go" | "use" | "enter" | "make" | "start", "split", "screen" | "mode" | "view"]
+        | ["open" | "go" | "show" | "put" | "turn", "in" | "into" | "on", "split", "screen" | "mode" | "view"] => &[],
+        ["split", "screen", "with" | "between", names @ ..] => names,
+        ["open" | "show" | "put", names @ .., "in" | "into" | "on", "split", "screen" | "mode" | "view"]
+        | ["open" | "show" | "put", names @ .., "in" | "into" | "on", "split-screen"]
+        | ["open" | "show", names @ .., "side", "by", "side"] => names,
+        ["go", "side", "by", "side"] => &[],
+        _ => return None,
+    };
+    let names: Vec<String> = names
+        .split(|w| *w == "and" || *w == "with")
+        .map(app_name)
+        .filter(|n| !["", "windows", "both", "apps"].contains(&n.as_str()))
+        .collect();
+    (names.len() <= 2).then_some(Step::Split(names))
+}
+
+/// "increase the brightness", "make the screen dimmer", "the screen is too bright".
+fn brightness(said: &[&str]) -> Option<Volume> {
+    let screen = |w: &&str| ["screen", "display", "monitor"].contains(w);
+    match said {
+        [.., "too", "bright"] if said.iter().any(&screen) => return Some(Volume::Down(10)),
+        [.., "too", "dark" | "dim"] if said.iter().any(&screen) => return Some(Volume::Up(10)),
+        ["dim" | "darken", rest @ ..] if rest.iter().any(&screen) => {
+            return brightness(&[&["decrease", "brightness"], rest].concat())
+        }
+        ["brighten", rest @ ..] if rest.iter().any(&screen) => {
+            return brightness(&[&["increase", "brightness"], rest].concat())
+        }
+        _ => {}
+    }
+    if !said.iter().any(|w| ["brightness", "brighter", "dimmer", "darker"].contains(w)) {
+        return None;
+    }
+    // The amounts are said as they are for the volume.
+    let same: Vec<&str> = said
+        .iter()
+        .map(|w| match *w {
+            "brightness" => "volume",
+            "brighter" => "louder",
+            "dimmer" | "darker" => "quieter",
+            w if screen(&w) => "the",
+            w => w,
+        })
+        .collect();
+    volume(&same).filter(|change| !matches!(change, Volume::Mute | Volume::Unmute))
 }
 
 fn volume(said: &[&str]) -> Option<Volume> {
@@ -1751,9 +1929,11 @@ fn keys(said: &[&str]) -> Option<Vec<Step>> {
         ["go", "back"] | ["go", "back", "page" | "one"] => one("go back", &[ALT, 0x25]),
         ["go", "forward"] | ["go", "forward", "page"] => one("go forward", &[ALT, 0x27]),
         ["refresh" | "reload"] | ["refresh" | "reload", "page" | "it" | "tab"] => one("refresh", &[0x74]),
-        ["copy"] | ["copy", "it"] => one("copy", &[CTRL, 0x43]),
-        ["paste"] | ["paste", "it"] => one("paste", &[CTRL, 0x56]),
-        ["cut"] | ["cut", "it"] => one("cut", &[CTRL, 0x58]),
+        ["copy"]
+        | ["copy", "it" | "text" | "file" | "folder" | "selected"]
+        | ["copy", "selected", "file" | "folder" | "files"] => one("copy", &[CTRL, 0x43]),
+        ["paste"] | ["paste", "it" | "text" | "file" | "folder" | "here"] => one("paste", &[CTRL, 0x56]),
+        ["cut"] | ["cut", "it" | "text" | "file" | "folder" | "selected"] => one("cut", &[CTRL, 0x58]),
         ["undo"] | ["undo", "it"] => one("undo", &[CTRL, 0x5A]),
         ["redo"] | ["redo", "it"] => one("redo", &[CTRL, 0x59]),
         ["select", "all"]
@@ -2142,6 +2322,66 @@ mod tests {
     }
 
     #[test]
+    fn splits_copies_and_makes() {
+        let split = |names: &[&str]| Some(vec![Step::Split(names.iter().map(|n| n.to_string()).collect())]);
+        assert_eq!(parse("Open in split mode."), split(&[]));
+        assert_eq!(parse("Split the screen."), split(&[]));
+        assert_eq!(parse("Open Notepad in split screen."), split(&["notepad"]));
+        assert_eq!(parse("open Chrome and Notepad side by side"), split(&["chrome", "notepad"]));
+        assert_eq!(parse("Copy this."), Some(vec![Keys("copy", &[CTRL, 0x43])]));
+        assert_eq!(parse("copy the text"), Some(vec![Keys("copy", &[CTRL, 0x43])]));
+        assert_eq!(parse("copy and paste it"), Some(vec![Keys("copy", &[CTRL, 0x43]), Keys("paste", &[CTRL, 0x56])]));
+        assert_eq!(
+            parse("Copy the Galileo folder."),
+            Some(vec![Step::CopyFile { name: "galileo".into(), cut: false }])
+        );
+        let made =
+            |name: Option<&str>, ending| Some(vec![Step::Create { name: name.map(String::from), ending, place: None }]);
+        assert_eq!(parse("Create a new file."), made(None, "txt"));
+        assert_eq!(parse("Uh, make a new folder called Summer Trips."), made(Some("Summer Trips"), ""));
+        assert_eq!(parse("Edit the Notes file."), Some(vec![Step::EditFile("Notes".into())]));
+    }
+
+    #[test]
+    fn brightness_is_not_volume() {
+        for (said, change) in [
+            ("Increase the brightness.", Up(10)),
+            ("increase brightness", Up(10)),
+            ("Set the brightness to 70 percent", Set(70)),
+            ("turn the screen brightness down a little", Down(5)),
+            ("make the screen brighter", Up(10)),
+            ("dim the screen", Down(10)),
+            ("the screen is too bright", Down(10)),
+            ("full brightness", Set(100)),
+        ] {
+            assert_eq!(parse(said), Some(vec![Step::Brightness(change)]), "{said}");
+        }
+        assert_eq!(parse("increase the volume"), Some(v(Up(10))));
+        assert_eq!(follow_up("a bit more", &[Step::Brightness(Up(10))]), Some(vec![Step::Brightness(Up(10))]));
+    }
+
+    #[test]
+    fn opening_is_not_selecting() {
+        for said in
+            ["Open Galileo folder.", "Uh, no, open the Galileo folder.", "Double click to open the Galileo folder"]
+        {
+            assert!(opens(said), "{said}");
+            assert!(!corrects(said), "{said}");
+        }
+        for said in ["click Galileo", "select the Galileo folder", "open"] {
+            assert!(!opens(said), "{said}");
+        }
+        assert!(corrects("open the red folder, no, the blue one"));
+        assert_eq!(undoubled("Double click to open the Galileo folder"), "open the galileo folder");
+        assert_eq!(undoubled("double click on Galileo"), "open galileo");
+        assert_eq!(undoubled("click Galileo"), "click Galileo");
+        for said in ["Yeah, open it.", "Open it.", "Uh, double click.", "Double click it.", "open this folder"] {
+            assert_eq!(parse(said), Some(vec![Step::OpenSelected]), "{said}");
+        }
+        assert_eq!(parse("Uh, no, open the Galileo folder."), Some(vec![Step::Open("galileo folder".into())]));
+    }
+
+    #[test]
     fn sound() {
         check(&[
             ("Increase the volume.", v(Up(10))),
@@ -2188,6 +2428,10 @@ mod tests {
             ("mute the tab", vec![Sound { on: false, tab: true }]),
             ("Close YouTube.", vec![CloseSite("youtube".into())]),
             ("Close YouTube tab.", vec![CloseSite("youtube".into())]),
+            ("Close Spotify a tab.", vec![CloseSite("spotify".into())]),
+            ("Close the Spotify tab.", vec![CloseSite("spotify".into())]),
+            ("Close the garden plans tab.", vec![CloseSite("garden plans".into())]),
+            ("Close the current tab.", vec![Keys("close tab", &[CTRL, 0x57])]),
             ("Check whose, uh, account is this.", vec![Ask("Check whose, uh, account is this".into())]),
             ("Open Windows.", vec![Keys("start menu", &[0x5B])]),
             ("Go to the first news.", vec![Item { n: 1, kind: Kind::Link }]),

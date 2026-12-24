@@ -88,7 +88,7 @@ impl Live<'_> {
             Some(t) => Some(self.screen.locate(window, t).ok_or("it moved or went away")?),
             None => None,
         };
-        let here = Here { window, command: Command { action, target }, seen: None };
+        let here = Here { window, command: Command { action, target }, seen: None, opens: false };
         self.agent.perform(&here, self.alive, self.screen, self.cursor, self.field).map(drop)
     }
 }
