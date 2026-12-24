@@ -53,6 +53,7 @@ To make the installer, with [Inno Setup](https://jrsoftware.org/isinfo.php): `in
 | `Alt+Space` | start or stop listening |
 | Say "stop", press `Esc` or move the mouse | stop what it is doing |
 | `Ctrl+Alt+Q` | quit |
+| Mouse in the top-left corner | stop what it is doing |
 
 ## Privacy
 

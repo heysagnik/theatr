@@ -66,7 +66,7 @@ const HELP: &str = "theatr [e2e] [options]
 
 Alt+Space (or the shortcut chosen in Settings) shows or hides the pill; hiding
 it leaves Theatr in the tray, whose menu opens the other screens and quits.
-Stop with Ctrl+Alt+Q, or push the mouse into the top-left corner.";
+Push the mouse into the top-left corner to stop what it is doing; Ctrl+Alt+Q quits.";
 
 fn run() -> models::Result<bool> {
     let mut options = Options::default();
@@ -200,10 +200,10 @@ fn run() -> models::Result<bool> {
         pill::run(agent, mic)?;
         return Ok(true);
     }
-    while !platform::killed() {
+    while !platform::quit_keys() {
         std::thread::sleep(Duration::from_millis(50));
     }
-    println!("Kill switch.");
+    logs::note("quit", serde_json::json!({"by": "Ctrl+Alt+Q"}));
     Ok(true)
 }
 

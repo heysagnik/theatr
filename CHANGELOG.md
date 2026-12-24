@@ -38,6 +38,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com), and versions 
   that were misheard as a similar word.
 - Private windows, spoken web addresses and "please …" requests.
 - Pressing a control that only resembles the one asked for.
+- The mouse in the top-left corner closed Theatr. It now only stops what is being done,
+  and the log records how Theatr was closed.
 
 ### Removed
 - The wake word, online research, history, and rewriting of spoken commands.

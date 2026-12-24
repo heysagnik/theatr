@@ -3,8 +3,8 @@
 //! Click it to type, or just speak. Drag it to any corner or the top or bottom
 //! centre. The global shortcut (Alt+Space), the tray icon, Esc in the empty box
 //! or the right-click menu hide it, and Esc calls off a risky action. Hiding
-//! leaves Theatr running in the tray; only the menu, Ctrl+Alt+Q or the top-left
-//! corner end it.
+//! leaves Theatr running in the tray; only the menu or Ctrl+Alt+Q end it. The
+//! mouse in the top-left corner stops what is going on.
 mod menu;
 
 use std::cell::RefCell;
@@ -363,6 +363,7 @@ struct Pill {
     drawn_live: bool,
     last: f64,
     escape_down: bool,
+    in_corner: bool,   // so that one visit to the corner stops once
     cancelled_at: f64, // the Esc that called something off must not also hide
     open: bool,
     peeking: bool,                             // shown by the agent while hidden: goes away again by itself
@@ -427,6 +428,7 @@ impl Pill {
             drawn_live: false,
             last: 0.0,
             escape_down: false,
+            in_corner: false,
             cancelled_at: -1.0,
             open: true,
             peeking: false,
@@ -939,14 +941,25 @@ impl Pill {
     fn keys(&mut self, now: f64) {
         let down = |k: VIRTUAL_KEY| unsafe { GetAsyncKeyState(k.0 as i32) as u16 & 0x8000 != 0 };
         let escape = down(VK_ESCAPE);
-        let quit = platform::killed();
+        let quit = platform::quit_keys();
+        // The corner is a stop, not a way out: it calls off what is going on.
+        let corner = platform::in_corner(platform::cursor());
+        let going = matches!(self.state.kind, Kind::Confirm | Kind::Working)
+            || self.agent.as_ref().is_some_and(|a| a.engaged());
+        if corner && !self.in_corner && going {
+            self.halt();
+        }
+        self.in_corner = corner;
         // Esc is read from every program, so all it may do is call things off.
         if escape && !self.escape_down && self.state.kind == Kind::Confirm {
             self.cancelled_at = now;
             self.halt(); // one Esc calls off a risky action
         }
         self.escape_down = escape;
-        self.open &= !quit;
+        if quit && self.open {
+            logs::note("quit", json!({"by": "Ctrl+Alt+Q"}));
+            self.open = false;
+        }
     }
 
     // ----------------------------------------------------------------- drawing
@@ -1579,7 +1592,10 @@ impl Pill {
                 self.toggle_mute();
             }
             menu::Outcome::Picked(2) => app_win::show_screen("settings", w!("Theatr settings")),
-            menu::Outcome::Picked(5) => self.open = false,
+            menu::Outcome::Picked(5) => {
+                logs::note("quit", json!({"by": "tray menu"}));
+                self.open = false;
+            }
             menu::Outcome::Escaped => restore(),
             _ => {}
         }

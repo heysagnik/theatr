@@ -631,11 +631,21 @@ pub fn type_text(text: &str) -> bool {
     true
 }
 
-/// Kill switch: Ctrl+Alt+Q, or the mouse pushed into the top-left corner.
-pub fn killed() -> bool {
+/// Ctrl+Alt+Q: the one key press that closes Theatr.
+pub fn quit_keys() -> bool {
     let down = |k: VIRTUAL_KEY| unsafe { GetAsyncKeyState(k.0 as i32) as u16 & 0x8000 != 0 };
-    let (x, y) = cursor();
-    (down(VK_CONTROL) && down(VK_MENU) && down(VIRTUAL_KEY(b'Q' as u16))) || (x <= 2 && y <= 2)
+    down(VK_CONTROL) && down(VK_MENU) && down(VIRTUAL_KEY(b'Q' as u16))
+}
+
+/// The top-left corner of the main screen. A screen to the left of it or above it has
+/// negative coordinates, which are not the corner.
+pub fn in_corner((x, y): (i32, i32)) -> bool {
+    (0..=2).contains(&x) && (0..=2).contains(&y)
+}
+
+/// Stop what is being done: the mouse pushed into the corner, or the quit keys.
+pub fn killed() -> bool {
+    in_corner(cursor()) || quit_keys()
 }
 
 /// Make Windows end this child when we end, even after a crash.
@@ -819,4 +829,13 @@ pub fn what_is_at((x, y): (i32, i32)) -> String {
 
 pub fn on_top(window: Window, (x, y): (i32, i32)) -> bool {
     unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) == hwnd(window) }
+}
+
+#[cfg(test)]
+mod corner_tests {
+    #[test]
+    fn only_the_main_screens_corner() {
+        assert!(super::in_corner((0, 0)) && super::in_corner((2, 2)));
+        assert!(!super::in_corner((3, 0)) && !super::in_corner((-800, -20)) && !super::in_corner((-1, 0)));
+    }
 }
