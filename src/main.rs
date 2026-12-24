@@ -22,6 +22,7 @@ mod glass;
 mod harness;
 mod icon;
 mod intent;
+mod know;
 #[cfg(test)]
 mod live;
 mod logs;

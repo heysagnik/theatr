@@ -11,6 +11,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com), and versions 
 - Drive mode: the pointer visibly moves, clicks, scrolls and types.
 - Reading the picture when a window has no usable accessibility tree.
 - "Check for updates" in Settings.
+- Knowing common apps: "open VS Code extensions", "show downloads in Edge", "new slide", and more
+  pages of Windows Settings.
 - Split screen: "split the screen", "open Notepad in split screen".
 - Making files and folders, opening files to edit, and copying a file by its name.
 - Screen brightness: "increase the brightness", "set the brightness to 70 percent".

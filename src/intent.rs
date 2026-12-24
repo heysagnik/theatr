@@ -172,6 +172,13 @@ pub enum Step {
         name: String,
         cut: bool,
     },
+    /// A part of an app or something it does: "VS Code settings", "new slide". No app: the
+    /// one in front. `said` is what to look for on screen where the app is not known.
+    Feature {
+        app: String,
+        what: String,
+        said: String,
+    },
     /// "search for x": the window's own search box if it has one, else the web.
     Search(String),
     /// "google x", "search the web for x": always the web.
@@ -876,8 +883,25 @@ fn clause(words: &str, tokens: &[Token]) -> Vec<Step> {
     if let Some(query) = question(words, &rest[..said.len()]) {
         return vec![Step::SearchWeb(query)];
     }
+    // "Open x in full screen": x, and then its window made big.
+    if let ["open" | "launch" | "start", name @ .., "in", "full", "screen"]
+    | ["open" | "launch" | "start", name @ .., "in", "fullscreen"]
+    | ["open" | "launch" | "start", name @ .., "maximized" | "maximised"] = said
+    {
+        let name: Vec<&str> = name.iter().copied().filter(|w| !["the", "my"].contains(w)).collect();
+        if !name.is_empty() && !["it", "this", "that", "video"].iter().any(|w| name.contains(w)) {
+            let name = app_name(&name);
+            return vec![Step::Open(name.clone()), Step::Window(Verb::Maximize, Who::App(name))];
+        }
+    }
+    if let Some(step) = crate::know::part_of_app(said) {
+        return vec![step];
+    }
     if let Some(steps) = command(said) {
         return steps;
+    }
+    if let Some(step) = crate::know::command(said) {
+        return vec![step];
     }
     let bare =
         ["select", "open", "click", "search", "go", "turn", "set", "get", "make", "type", "press", "hit", "play"];
@@ -2116,6 +2140,10 @@ pub(crate) fn app_name(said: &[&str]) -> String {
         "microsoft edge" | "edge browser" | "browser edge" => "edge",
         "google chrome" | "chrome browser" | "browser chrome" => "chrome",
         "chat gpt" => "chatgpt",
+        // As it is often misheard.
+        "wheel score" | "your score" | "vs score" | "v s code" | "bs code" | "vs court" | "visual studio code" => {
+            "vs code"
+        }
         "you tube" => "youtube",
         "command line" | "command prompt" | "console" => "terminal",
         _ => return name,
@@ -2392,6 +2420,31 @@ mod tests {
     }
     fn clear() -> Vec<Step> {
         vec![Keys("clear text", &[CTRL, 0x41]), Keys("delete text", &[0x2E])]
+    }
+
+    #[test]
+    fn parts_of_apps_and_full_screen() {
+        let feature = |app: &str, what: &str, said: &str| {
+            Some(vec![Step::Feature { app: app.into(), what: what.into(), said: said.into() }])
+        };
+        assert_eq!(parse("Open VS Code settings"), feature("vs code", "settings", "open settings"));
+        assert_eq!(
+            parse("Open VS Code extension and click Update."),
+            Some(vec![
+                Step::Feature { app: "vs code".into(), what: "extension".into(), said: "open extension".into() },
+                Screen("click Update".into())
+            ])
+        );
+        assert_eq!(parse("Format the document."), feature("", "format the document", "format the document"));
+        let big = Some(vec![Open("vs code".into()), Step::Window(Verb::Maximize, Who::App("vs code".into()))]);
+        assert_eq!(parse("Open VS Code in full screen."), big);
+        assert_eq!(parse("Open your score in full screen."), big);
+        assert_eq!(
+            parse("Maximize wheel score."),
+            Some(vec![Step::Window(Verb::Maximize, Who::App("vs code".into()))])
+        );
+        assert_eq!(parse("Open VS Code"), Some(vec![Open("vs code".into())]));
+        assert_eq!(parse("open bluetooth settings"), Some(vec![Open("bluetooth settings".into())]));
     }
 
     #[test]
@@ -2887,7 +2940,7 @@ mod tests {
             ("zoom in on the map", screen("zoom in on the map")),
             ("save this file", key("save", &[CTRL, 0x53])),
             ("click save", screen("click save")),
-            ("save as", screen("save as")),
+            ("save as", vec![Step::Feature { app: "".into(), what: "save as".into(), said: "save as".into() }]),
             ("delete the last word", key("delete word", &[CTRL, 0x08])),
             ("show all windows", key("task view", &[WIN, 0x09])),
             ("open the start menu", key("start menu", &[WIN])),

@@ -32,6 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::drive;
 use crate::intent::{Kind, Media, Verb, Volume, Which, Who};
+use crate::know::How;
 use crate::{app_win, platform};
 
 pub struct Win {
@@ -420,6 +421,28 @@ fn system_place(name: &str) -> Option<&'static str> {
         "wifi settings" | "wi-fi settings" | "wi fi settings" => "ms-settings:network-wifi",
         "display settings" => "ms-settings:display",
         "sound settings" => "ms-settings:sound",
+        "network settings" | "internet settings" => "ms-settings:network",
+        "battery settings" | "power settings" => "ms-settings:powersleep",
+        "notification settings" | "notifications settings" => "ms-settings:notifications",
+        "keyboard settings" => "ms-settings:typing",
+        "mouse settings" => "ms-settings:mousetouchpad",
+        "touchpad settings" => "ms-settings:devices-touchpad",
+        "printer settings" | "printers" => "ms-settings:printers",
+        "storage settings" => "ms-settings:storagesense",
+        "privacy settings" => "ms-settings:privacy",
+        "microphone settings" => "ms-settings:privacy-microphone",
+        "default apps" | "default app settings" => "ms-settings:defaultapps",
+        "installed apps" | "app settings" | "apps settings" => "ms-settings:appsfeatures",
+        "startup apps" | "startup settings" => "ms-settings:startupapps",
+        "taskbar settings" => "ms-settings:taskbar",
+        "wallpaper settings" | "background settings" => "ms-settings:personalization-background",
+        "theme settings" | "themes settings" => "ms-settings:themes",
+        "lock screen settings" => "ms-settings:lockscreen",
+        "date and time settings" | "time settings" => "ms-settings:dateandtime",
+        "language settings" => "ms-settings:regionlanguage",
+        "accessibility settings" => "ms-settings:easeofaccess",
+        "account settings" | "accounts settings" => "ms-settings:yourinfo",
+        "windows update" | "update settings" => "ms-settings:windowsupdate",
         "downloads" | "downloads folder" | "download folder" => "shell:Downloads",
         "documents" | "documents folder" => "shell:Personal",
         "pictures" | "pictures folder" => "shell:My Pictures",
@@ -1064,6 +1087,67 @@ pub fn opened(window: platform::Window, before: &(isize, String), alive: &dyn Fn
         }
     }
     false
+}
+
+// ---- what apps can do ----
+
+/// Waits for an app that has just been started to show more than an empty frame.
+pub fn ready(screen: &platform::Screen, window: platform::Window, alive: &dyn Fn() -> bool) {
+    let start = Instant::now();
+    while alive() && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(300));
+        if screen.tree(window).is_ok_and(|t| !t.sparse()) {
+            std::thread::sleep(Duration::from_millis(500));
+            return;
+        }
+    }
+}
+
+/// Goes to a part of an app the way its own shortcut does. True if the screen was seen
+/// to change.
+pub fn use_feature(
+    screen: &platform::Screen,
+    window: platform::Window,
+    how: How,
+    alive: &dyn Fn() -> bool,
+) -> Result<bool, &'static str> {
+    const NO: &str = "Windows did not accept the keys. That window may be run as administrator";
+    if !bring_front(window) {
+        return Err("that window would not come forward");
+    }
+    let names =
+        || -> Vec<String> { screen.controls(window, 600).unwrap_or_default().into_iter().map(|c| c.name).collect() };
+    let before = (platform::title_of(window), names());
+    let front = in_view(window).0;
+    match how {
+        How::Keys(groups) => {
+            for keys in groups {
+                if !platform::chord(keys) {
+                    return Err(NO);
+                }
+                std::thread::sleep(Duration::from_millis(120));
+            }
+        }
+        How::Page(page) => {
+            let exe = app_win::exe_name(window).unwrap_or_default();
+            let scheme = if exe == "msedge.exe" { "edge" } else { exe.trim_end_matches(".exe") };
+            if !platform::chord(&[VK_CONTROL.0, b'T' as u16]) {
+                return Err(NO);
+            }
+            std::thread::sleep(Duration::from_millis(400));
+            drive::write(&format!("{scheme}://{page}"), alive)?;
+            platform::chord(&[VK_RETURN.0]);
+        }
+    }
+    let start = Instant::now();
+    while alive() && start.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(200));
+        // A window of its own, such as a file's properties, comes in front.
+        if in_view(window).0 != front || (platform::title_of(window), names()) != before {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 // ---- window verbs ----
@@ -2646,6 +2730,23 @@ mod tests {
         println!("paused, played: {done:?}; closed the named tab: {closed:?}");
         assert_eq!(done, [Ok(()), Ok(())]);
         assert_eq!(closed, Some((Ok(()), 2, 1)));
+    }
+
+    /// Goes to parts of an app that is open: THEATR_PARTS="vs code:extensions,vs code:settings".
+    #[test]
+    #[ignore]
+    fn live_parts() {
+        let Ok(parts) = std::env::var("THEATR_PARTS") else { return };
+        platform::dpi_aware();
+        let screen = platform::Screen::new().unwrap();
+        for part in parts.split(',') {
+            let (app, what) = part.split_once(':').unwrap();
+            let window = find_app(app).expect("open").window;
+            let how = crate::know::how(&app_win::exe_name(window).unwrap(), what).expect("known");
+            let done = use_feature(&screen, window, how, &|| true);
+            println!("part {part}: {done:?}, now \"{}\"", platform::title_of(window));
+            assert_eq!(done, Ok(true));
+        }
     }
 
     /// Puts two real apps side by side and leaves them so: THEATR_SPLIT="notepad,file explorer".

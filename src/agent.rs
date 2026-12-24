@@ -18,7 +18,7 @@ use crate::planner::{self, Action, Command};
 use crate::platform::{self, Control, Screen, Window};
 use crate::tree::{Found, Tree};
 use crate::vision::Vision;
-use crate::{app_win, config, desktop, dictation, ears, files, models, route};
+use crate::{app_win, config, desktop, dictation, ears, files, know, models, route};
 use crate::{harness, logs};
 
 mod assist;
@@ -906,6 +906,7 @@ impl Agent {
             Step::Open(_)
                 | Step::OpenSelected
                 | Step::Split(_)
+                | Step::Feature { .. }
                 | Step::Create { .. }
                 | Step::EditFile(_)
                 | Step::PlayMusic(_)
@@ -1105,6 +1106,34 @@ impl Agent {
                 }
                 format!("Opened {name}")
             }
+            Step::Feature { app, what, said } => {
+                let window = if app.is_empty() {
+                    front()?
+                } else {
+                    let was = desktop::find_app(app).is_some();
+                    let (window, _) = desktop::open_named(screen, app, alive).map_err(|e| {
+                        if e == "unknown" {
+                            "I do not know that app"
+                        } else {
+                            e
+                        }
+                    })?;
+                    if !was {
+                        desktop::ready(screen, window, alive);
+                    }
+                    window
+                };
+                let program = app_win::exe_name(window).unwrap_or_default();
+                match know::how(&program, what) {
+                    Some(how) if desktop::use_feature(screen, window, how, alive)? => format!("Went to {what}"),
+                    // Some things, such as bold text, cannot be seen to change.
+                    Some(_) => format!("Pressed the shortcut for {what}"),
+                    None => {
+                        self.find_and_do(said, patience, alive, screen, cursor, field)?;
+                        return Ok(None);
+                    }
+                }
+            }
             Step::Split(names) => desktop::split(screen, names, front().ok(), alive)?,
             Step::Create { name, ending, place } => {
                 let dir = match place {
@@ -1172,6 +1201,12 @@ impl Agent {
                             let tree = front().and_then(|w| screen.tree(w).map_err(|_| "")).unwrap_or_default();
                             !matches!(tree.find(&said), None | Some(Found::Missing))
                         };
+                        // "Open extensions", in an app known to have them.
+                        let program = front().ok().and_then(app_win::exe_name).unwrap_or_default();
+                        if know::how(&program, name).is_some() {
+                            let part = Step::Feature { app: String::new(), what: name.clone(), said };
+                            return self.step(&part, patience, alive, screen, cursor, field);
+                        }
                         let shown = front().ok().and_then(desktop::folder_shown);
                         let kept = files::find(name, true, shown.as_deref())
                             .or_else(|| files::find(name, false, shown.as_deref()).filter(|_| name.ends_with(" file")));
@@ -1927,6 +1962,7 @@ fn doing(step: &Step) -> String {
         Step::Open(name) => format!("Opening {name}"),
         Step::OpenSelected => "Opening it".into(),
         Step::Split(_) => "Splitting the screen".into(),
+        Step::Feature { what, .. } => format!("Going to {what}"),
         Step::Create { ending, .. } => if ending.is_empty() { "Making a folder" } else { "Making a file" }.into(),
         Step::EditFile(name) => format!("Opening {name}"),
         Step::CopyFile { name, cut } => format!("{} {name}", if *cut { "Cutting" } else { "Copying" }),
