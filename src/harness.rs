@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::flows;
 use crate::planner;
 use crate::platform::Control;
 
@@ -55,8 +56,12 @@ pub enum Tool {
     Click(Control),
     Type(Control, String),
     Press(&'static str),
-    Scroll { up: bool },
+    Scroll {
+        up: bool,
+    },
     Open(String),
+    /// Turns down an offer that is in the way.
+    Dismiss(Control),
     Done,
     GiveUp,
 }
@@ -69,6 +74,7 @@ impl Tool {
             Tool::Press(key) => format!("press {key}"),
             Tool::Scroll { up } => format!("scroll {}", if *up { "up" } else { "down" }),
             Tool::Open(name) => format!("open {name}"),
+            Tool::Dismiss(c) => format!("dismiss with {}", c.name),
             Tool::Done => "done".into(),
             Tool::GiveUp => "give up".into(),
         }
@@ -124,7 +130,13 @@ fn words(text: &str) -> Vec<String> {
 pub fn is_task(said: &str) -> bool {
     let all = words(said);
     let said: Vec<&str> = all.iter().map(String::as_str).skip_while(|w| POLITE.contains(w)).collect();
-    if !(3..=30).contains(&said.len()) || said.iter().any(|w| ["he", "she", "they", "i", "we"].contains(w)) {
+    if said.len() > 30 || said.iter().any(|w| ["he", "she", "they", "i", "we"].contains(w)) {
+        return false;
+    }
+    if flows::find(&said.join(" ")).is_some() {
+        return true;
+    }
+    if said.len() < 3 {
         return false;
     }
     let line = said.join(" ");
@@ -293,7 +305,9 @@ fn allowed(tool: &Tool, goal: &Goal) -> Result<(), String> {
             if planner::risky(&c.name) && !planner::risky(text) {
                 return Err(format!("I will not press {}: you did not ask for that", c.name));
             }
-            if shared(&c.name, &about).is_empty() && !(a_way(&c.name) && changing(text)) && !planner::risky(&c.name) {
+            let on_the_way = flows::find(text).is_some_and(|f| f.level(&c.name).is_some());
+            let tied = !shared(&c.name, &about).is_empty() || (a_way(&c.name) && changing(text)) || on_the_way;
+            if !tied && !planner::risky(&c.name) {
                 return Err(format!("{} has nothing to do with what you asked", c.name));
             }
         }
@@ -308,6 +322,7 @@ fn allowed(tool: &Tool, goal: &Goal) -> Result<(), String> {
                 return Err(format!("you did not ask me to open {name}"));
             }
         }
+        Tool::Dismiss(c) if !flows::an_offer(&c.name) => return Err(format!("{} is not mine to press", c.name)),
         // Enter sends messages and accepts dialogs.
         Tool::Press("enter") => {
             let said = words(text);
@@ -572,6 +587,8 @@ pub fn run(world: &mut dyn World, model: &dyn Model, goal: &Goal, rehearse: bool
     let mut first = opener(&goal.text).filter(|_| goal.chosen.is_none());
     let mut chosen = goal.chosen.clone();
     let switch = switch_goal(&goal.text);
+    let flow = flows::find(&goal.text);
+    let mut looked_lower = false;
     let end = loop {
         if !world.alive() {
             break End::Stopped;
@@ -614,6 +631,18 @@ pub fn run(world: &mut dyn World, model: &dyn Model, goal: &Goal, rehearse: bool
             break End::Failed("that was taking too long, so I stopped".into());
         }
 
+        // A known workflow: what is in the way first, then the next place on the path.
+        let spent = |c: &Control| {
+            tried.iter().any(|(done, on)| *on == screen && matches!(done, Tool::Click(x) | Tool::Dismiss(x) if x == c))
+        };
+        let offer = flows::in_the_way(&full.items).filter(|c| !spent(c));
+        let along = flow.and_then(|f| f.next(&full.items, spent));
+        if flow.is_some() && along.is_none() && offer.is_none() {
+            if let Some(why) = flows::needs_the_person(&full.items, &goal.text) {
+                break End::Failed(why.into());
+            }
+        }
+
         let asked = Instant::now();
         let tool = if let Some(name) = first.take() {
             Some(Tool::Open(name))
@@ -623,6 +652,10 @@ pub fn run(world: &mut dyn World, model: &dyn Model, goal: &Goal, rehearse: bool
             found.as_ref().filter(|(_, i)| !tried.iter().any(|(done, _)| *done == Tool::Click(i.control.clone())))
         {
             Some(Tool::Click(item.control.clone()))
+        } else if let Some(offer) = offer {
+            Some(Tool::Dismiss(offer))
+        } else if let Some(next) = along {
+            Some(Tool::Click(next))
         } else {
             let user = prompt(goal, &view, &history);
             let spent: Vec<Tool> = tried
@@ -655,6 +688,20 @@ pub fn run(world: &mut dyn World, model: &dyn Model, goal: &Goal, rehearse: bool
                 } else {
                     last_failure
                 });
+            }
+            // A person would look further down before giving up.
+            Tool::GiveUp if flow.is_some() && !looked_lower => {
+                note("looking lower");
+                looked_lower = true;
+                if rehearse {
+                    break End::Unchecked("would scroll down".into());
+                }
+                if let Err(why) = world.scroll(false) {
+                    break End::Failed(why.into());
+                }
+                steps += 1;
+                world.settle();
+                continue;
             }
             Tool::GiveUp => {
                 note("gave up");
@@ -714,7 +761,7 @@ pub fn run(world: &mut dyn World, model: &dyn Model, goal: &Goal, rehearse: bool
             break End::Stopped;
         }
         let did = match &tool {
-            Tool::Click(c) => world.click(c),
+            Tool::Click(c) | Tool::Dismiss(c) => world.click(c),
             Tool::Type(c, text) => world.type_into(c, text),
             Tool::Press(key) => world.press(key),
             Tool::Scroll { up } => world.scroll(*up),
@@ -745,6 +792,13 @@ pub fn run(world: &mut dyn World, model: &dyn Model, goal: &Goal, rehearse: bool
             unchanged = 0;
             changes += 1;
             history.push(format!("{} (the screen changed)", tool.describe()));
+            // The workflow's own thing was pressed, and nothing asks for it again.
+            if let (Some(flow), Tool::Click(c)) = (flow, &tool) {
+                if flow.level(&c.name) == Some(0) && !after.items.iter().any(|i| flow.level(&i.control.name) == Some(0))
+                {
+                    break End::Unchecked(history.join(", "));
+                }
+            }
             // Back on a screen already left twice: the steps lead nowhere.
             seen.push(screen);
             let now = screen_of(&after);

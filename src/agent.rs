@@ -566,7 +566,7 @@ impl Agent {
             let correcting = !self.dictating.load(Ordering::SeqCst) && intent::corrects(&words);
             let steps = match known {
                 Some(steps) if intent::confident(&steps) && !correcting => Some(steps),
-                _ if task && parts => None,
+                _ if task && (parts || crate::flows::find(&words).is_some()) => None,
                 known => {
                     let meant = self.meant(&words, known.is_some(), ticket);
                     if correcting {

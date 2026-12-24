@@ -18,6 +18,7 @@ mod ears;
 #[cfg(test)]
 mod fence;
 mod files;
+mod flows;
 mod glass;
 mod harness;
 mod icon;

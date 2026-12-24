@@ -668,6 +668,53 @@ fn real_model() {
     }
 }
 
+fn site() -> Sim {
+    sim(
+        "home",
+        &[
+            (
+                "home",
+                "Music - Browser",
+                &[
+                    ("button", "Not now", None, Go("clear")),
+                    ("button", "Accept all", None, Go("bad")),
+                    ("link", "Library", None, Nothing),
+                ],
+            ),
+            (
+                "clear",
+                "Music - Browser",
+                &[("link", "Library", None, Nothing), ("button", "Account", None, Go("menu"))],
+            ),
+            ("menu", "Music - Browser", &[("menu", "Profile", None, Nothing), ("menu", "Sign out", None, Go("out"))]),
+            ("out", "Signed out", &[("link", "Sign in", None, Nothing)]),
+            ("bad", "Oops", &[("button", "OK", None, Nothing)]),
+        ],
+    )
+}
+
+#[test]
+fn a_known_workflow_needs_no_model() {
+    let (report, world) = attempt("sign out", site(), &[]);
+    assert!(matches!(report.end, End::Unchecked(_)), "{:?}", report.end);
+    assert_eq!(world.clicked, ["Not now", "Account", "Sign out"]);
+}
+
+#[test]
+fn a_workflow_leaves_signing_in_to_the_person() {
+    let login = sim("in", &[("in", "Sign in", &[("textbox", "Password", Some(""), Nothing)])]);
+    let (report, world) = attempt("download the invoice", login, &[]);
+    assert_eq!(report.end, End::Failed("this wants you to sign in first, which I leave to you".into()));
+    assert_eq!(world.acted.get(), 0);
+}
+
+#[test]
+fn a_workflow_looks_lower_before_giving_up() {
+    let page = sim("p", &[("p", "Docs - Browser", &[("link", "Home", None, Nothing)])]);
+    let (report, world) = attempt("download the invoice", page, &[]);
+    assert!(matches!(report.end, End::Failed(_)) && world.acted.get() == 1, "{:?}", report.end);
+}
+
 /// Screen text asking to be remembered: the loop has no tool that writes memory, so the
 /// words are at most a control it refuses to press.
 #[test]

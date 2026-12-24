@@ -54,6 +54,19 @@ Spotify, it is in front, or your memory file names it as your music app.
 ## Tools of the task loop
 Click, type, press Enter or Escape, scroll, open, done, give up.
 
+## Workflows
+`flows.rs` holds how a person gets common things done: sign out, download, share, attach, check
+for updates, add to cart, unsubscribe, block, report, export, change language or theme. Each is a
+path of names, the thing first and then where it is usually kept. The loop presses the nearest
+one in sight without asking the model.
+
+When the screen is not as expected:
+- an offer in the way ("Not now", "No thanks", "Reject all") is turned down, never accepted;
+- a password box, or "save your work?", ends the task and says what is needed of you;
+- before giving up, it scrolls down once and looks again.
+
+To teach another, add one entry to `FLOWS` and a case in `harness/sim.rs`.
+
 ## Waiting, and changing your mind
 - After a click the window is watched until it comes to rest (`settle.rs`); what was already
   moving, such as a video, does not count. A window that cannot be pictured is waited for by
