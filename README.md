@@ -4,7 +4,7 @@ A voice assistant for Windows that uses your computer the way you would. Press a
 what you want, and it finds the right button, moves the pointer, clicks, scrolls and types.
 Speech recognition and the language model run on your own machine.
 
-> **Status: early.** It works day to day on the author's laptop and has not been tested widely.
+> **Status: early.** It has not been tested widely.
 
 ## What it does
 
