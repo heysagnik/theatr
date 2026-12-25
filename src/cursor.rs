@@ -96,7 +96,7 @@ impl Cursor {
                 let p = if motion { (t / glide).min(1.0) } else { 1.0 };
                 let ease = 1.0 - (1.0 - p).powi(3);
                 at = (from.0 + (to.0 - from.0) * ease, from.1 + (to.1 - from.1) * ease);
-                let ripple = motion.then(|| (t - glide) / RIPPLE).filter(|r| (0.0..1.0).contains(r));
+                let ripple = motion.then_some((t - glide) / RIPPLE).filter(|r| (0.0..1.0).contains(r));
                 let opacity = (1.0 - (t - STAY).max(0.0) / FADE).clamp(0.0, 1.0);
                 let image = draw(scale, pad, accent, ripple);
                 glass::paint(window, &image, (at.0 - pad) as i32, (at.1 - pad) as i32, (255.0 * opacity) as u8);
